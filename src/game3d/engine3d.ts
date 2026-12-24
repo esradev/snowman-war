@@ -1,0 +1,2950 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { sound } from '../game/audio';
+import {
+  LEVELS,
+  getLevelConfig,
+  type LevelConfig,
+  type SnowmanVariant,
+} from '../game/levels';
+import {
+  BEST_SCORE_KEY,
+  BUILD_RECIPES,
+  CHARACTER_STORAGE_KEY,
+  CYCLE_DURATION,
+  DAY_END,
+  DUSK_END,
+  NIGHT_END,
+  canAfford,
+  type CharacterGender,
+  type DayPhase,
+  type GameMode,
+  type HudSnapshot,
+  type Inventory,
+  type ResourceType,
+  type Stats,
+  type StructureType,
+  type ToolId,
+} from '../game/types';
+import {
+  createCampHomeModel,
+  createCampfireModel,
+  createCamperModel,
+  createFamilyMemberModel,
+  createFishModel,
+  createIceBlockModel,
+  createIceHoleModel,
+  createIceNodeModel,
+  createLandmarkModel,
+  createSnowNodeModel,
+  createSnowWallModel,
+  createSnowmanModel,
+  createWoodNodeModel,
+  disposeObject3D,
+  type CampfireRig,
+  type CamperRig,
+  type FamilyRig,
+  type FamilyRole,
+  type SnowmanRig,
+  type TentRig,
+} from './models';
+import { createGameTextures, type GameTextures } from './textures';
+
+const DEFAULT_LAKE_RADIUS = 18.5;
+const GRID_STEP = 2.0;
+const MELEE_RANGE = 2.6;
+
+// Reusable scratch math objects (zero per-frame GC pressure)
+const _v1 = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
+const _fwd = new THREE.Vector3();
+const _right = new THREE.Vector3();
+const _mat4 = new THREE.Matrix4();
+const _quat = new THREE.Quaternion();
+const _euler = new THREE.Euler();
+const _scale = new THREE.Vector3();
+const _color = new THREE.Color();
+const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+interface Structure3D {
+  id: number;
+  type: StructureType;
+  gx: number;
+  gz: number;
+  x: number;
+  z: number;
+  hp: number;
+  maxHp: number;
+  fuel?: number;
+  hitFlash: number;
+  placePop: number;
+  group: THREE.Group;
+  campfire?: CampfireRig;
+  tent?: TentRig;
+}
+
+interface ResourceNode3D {
+  id: number;
+  type: ResourceType;
+  x: number;
+  z: number;
+  amount: number;
+  maxAmount: number;
+  respawnTimer: number;
+  shake: number;
+  group: THREE.Group;
+}
+
+interface Snowman3D {
+  id: number;
+  variant: SnowmanVariant;
+  damage: number;
+  x: number;
+  z: number;
+  hp: number;
+  maxHp: number;
+  speed: number;
+  attackCooldown: number;
+  hitFlash: number;
+  knockVx: number;
+  knockVz: number;
+  walkPhase: number;
+  melting: number;
+  rig: SnowmanRig;
+}
+
+interface FishDrop3D {
+  mesh: THREE.Group;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+}
+
+interface Particle3D {
+  mesh: THREE.Mesh;
+  vx: number;
+  vy: number;
+  vz: number;
+  gravity: number;
+  life: number;
+  maxLife: number;
+  startScale: number;
+}
+
+interface Debris3D {
+  mesh: THREE.Mesh;
+  vx: number;
+  vy: number;
+  vz: number;
+  rx: number;
+  ry: number;
+  rz: number;
+  gravity: number;
+  groundY: number;
+  life: number;
+  maxLife: number;
+  startScale: number;
+}
+
+interface FamilyMember3D {
+  role: FamilyRole;
+  rig: FamilyRig;
+  x: number;
+  z: number;
+  targetX: number;
+  targetZ: number;
+  facing: number;
+  walkPhase: number;
+  waitTimer: number;
+  enterProgress: number; // 0 = outside, 1 = safely inside tent
+  waveTimer: number;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function dist2(ax: number, az: number, bx: number, bz: number): number {
+  return Math.hypot(bx - ax, bz - az);
+}
+
+function detectSoftwareGl(): boolean {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export class Frosthole3DEngine {
+  private container: HTMLElement;
+  private onHudUpdate: (snapshot: HudSnapshot) => void;
+  private isSoftwareGl: boolean;
+
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private controls: OrbitControls;
+  private textures: GameTextures;
+  private fog: THREE.FogExp2;
+
+  private keyLight: THREE.DirectionalLight;
+  private hemiLight: THREE.HemisphereLight;
+  private rimLight: THREE.DirectionalLight;
+  private iceMat!: THREE.MeshPhysicalMaterial;
+  private snowMat!: THREE.MeshStandardMaterial;
+  private rockMat!: THREE.MeshStandardMaterial;
+  private envGroup = new THREE.Group();
+  private builtEnvLevelId = -1;
+  private landmarkColliders: Array<{ x: number; z: number; r: number }> = [];
+  private auroraMeshes: THREE.Mesh[] = [];
+  private snowPoints!: THREE.Points;
+  private snowPositions!: Float32Array;
+  private snowVel!: Float32Array;
+  private ghostGroup: THREE.Group;
+  private ghostMat: THREE.MeshBasicMaterial;
+  private rippleMesh: THREE.Mesh;
+  private bobberGroup: THREE.Group;
+  private fishingLine: THREE.Line;
+  private linePositions: Float32Array;
+  private biteMarker: THREE.Mesh;
+
+  private frameId = 0;
+  private destroyed = false;
+  private lastTime = 0;
+  private elapsed = 0;
+  private hudEmitTimer = 0;
+
+  // Game state
+  private mode: GameMode = 'TITLE_MENU';
+  private currentLevel: LevelConfig = LEVELS[0];
+  private lakeRadius = DEFAULT_LAKE_RADIUS;
+  private bossSpawnedThisLevel = false;
+  private levelStarsEarned = 0;
+  private day = 1;
+  private cycleTime = 4;
+  private prevPhase: DayPhase = 'DAY';
+  private bannerText: string | null = null;
+  private bannerKey: HudSnapshot['bannerKey'] = null;
+  private bannerDay = 1;
+  private bannerTimer = 0;
+  private gameOverReason: string | null = null;
+  private gameOverReasonKey: 'froze' | 'tent' | 'snowmen' | null = null;
+  private onLevelComplete?: (levelId: number, stars: number) => void;
+
+  private nextId = 1;
+  private structures: Structure3D[] = [];
+  private nodes: ResourceNode3D[] = [];
+  private snowmen: Snowman3D[] = [];
+  private fishDrops: FishDrop3D[] = [];
+  private particles: Particle3D[] = [];
+  private debris: Debris3D[] = [];
+  private family: FamilyMember3D[] = [];
+  private sharedParticleGeo = new THREE.BoxGeometry(0.16, 0.16, 0.16);
+
+  // Player state
+  private character: CharacterGender = 'man';
+  private camper: CamperRig;
+  private px = 0.8;
+  private pz = 1.6;
+  private pFacing = Math.PI * 0.35;
+  private pWalkPhase = 0;
+  private pSitting = true;
+  private pHp = 100;
+  private pMaxHp = 100;
+  private pWarmth = 100;
+  private pMaxWarmth = 100;
+  private pNearFire = true;
+  private pSheltered = false;
+  private torchLit = false;
+  private torchFuel = 0; // 0..100
+  private wolfHowlTimer = 9;
+  private swingTimer = 0;
+  private attackCooldownTimer = 0;
+  private readonly attackCooldownDuration = 0.42;
+  private stepDustTimer = 0;
+  private tourPaused = false;
+  private titleStartBlocked = false;
+
+  private inventory: Inventory = { snow: 9, ice: 4, wood: 6, fish: 2 };
+  private selectedTool: ToolId = 'act';
+  private buildRotationStep = 0; // 0..3 => 0°, 45°, 90°, 135°
+  private stats: Stats;
+
+  // Fishing
+  private fishingActive = false;
+  private fishingHoleId: number | null = null;
+  private fishingPhase: 'idle' | 'waiting' | 'bite' = 'idle';
+  private fishingTimer = 4;
+  private fishingBiteWindow = 0;
+  private titleFishTimer = 3.5;
+  private snowmanSpawnTimer = 3.5;
+  private shakeTimer = 0;
+
+  // Input
+  private keys = new Set<string>();
+  private joyX = 0;
+  private joyY = 0;
+  private orbitTargetVel = 0;
+  private pointerDownPos = { x: 0, y: 0 };
+  private raycaster = new THREE.Raycaster();
+  private ndc = new THREE.Vector2();
+  private lastCamTarget = new THREE.Vector3(0.4, 0.9, 0.6);
+
+  constructor(
+    container: HTMLElement,
+    onHudUpdate: (snapshot: HudSnapshot) => void,
+    onLevelComplete?: (levelId: number, stars: number) => void
+  ) {
+    this.container = container;
+    this.onHudUpdate = onHudUpdate;
+    this.onLevelComplete = onLevelComplete;
+    this.isSoftwareGl = detectSoftwareGl();
+
+    const best = this.loadBest();
+    this.stats = {
+      nightsSurvived: 0,
+      fishCaught: 0,
+      blocksBuilt: 0,
+      snowmenMelted: 0,
+      bestNights: best.bestNights,
+      bestFish: best.bestFish,
+    };
+
+    // Renderer setup per modern Three.js PBR pipeline
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.touchAction = 'none';
+    container.appendChild(this.renderer.domElement);
+
+    // Scene & horizon fog
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x0d1f2d);
+    this.fog = new THREE.FogExp2(0x0d1f2d, 0.017);
+    this.scene.fog = this.fog;
+
+    // Mandatory studio environment map via RoomEnvironment (runs on every device)
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.textures = createGameTextures(maxAniso);
+
+    // Camera & 360° OrbitControls
+    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(46, aspect, 0.25, 160);
+    this.camera.position.set(11.5, 9.2, 13.5);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = !this.isSoftwareGl;
+    this.controls.dampingFactor = 0.07;
+    this.controls.enablePan = false; // camera smoothly follows player instead
+    this.controls.minPolarAngle = 0.34;
+    this.controls.maxPolarAngle = 1.24;
+    this.controls.minDistance = 6.5;
+    this.controls.maxDistance = 28;
+    // Unrestricted 360° rotation so player can view every side of the Iceland camp!
+    this.controls.minAzimuthAngle = -Infinity;
+    this.controls.maxAzimuthAngle = Infinity;
+    this.controls.target.set(0.4, 0.9, 0.6);
+    this.controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_ROTATE,
+    };
+
+    // Warm/cool 3-point lighting rig
+    this.hemiLight = new THREE.HemisphereLight(0x8bc2e6, 0x1a2c38, 0.78);
+    this.scene.add(this.hemiLight);
+
+    this.keyLight = new THREE.DirectionalLight(0xffebd0, 1.55);
+    this.keyLight.position.set(16, 22, 14);
+    this.keyLight.castShadow = !this.isSoftwareGl;
+    this.keyLight.shadow.mapSize.set(1024, 1024);
+    this.keyLight.shadow.camera.near = 2;
+    this.keyLight.shadow.camera.far = 65;
+    this.keyLight.shadow.camera.left = -22;
+    this.keyLight.shadow.camera.right = 22;
+    this.keyLight.shadow.camera.top = 22;
+    this.keyLight.shadow.camera.bottom = -22;
+    this.keyLight.shadow.bias = -0.0005;
+    this.keyLight.shadow.normalBias = 0.02;
+    this.scene.add(this.keyLight);
+
+    this.rimLight = new THREE.DirectionalLight(0x7ac5f0, 0.58);
+    this.rimLight.position.set(-18, 12, -16);
+    this.scene.add(this.rimLight);
+
+    // Build 360° Iceland environment
+    this.buildEnvironment();
+
+    // Load saved character choice & build player camper rig
+    this.character = this.loadCharacter();
+    this.camper = createCamperModel(this.textures, this.character);
+    this.scene.add(this.camper.root);
+
+    // Placement ghost preview (wide wall slab with subtle front stripe so rotation angle is unmistakable)
+    this.ghostMat = new THREE.MeshBasicMaterial({
+      color: 0x62f0c2,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    });
+    this.ghostGroup = new THREE.Group();
+    const gBox = new THREE.Mesh(new THREE.BoxGeometry(GRID_STEP - 0.1, 1.18, 0.72), this.ghostMat);
+    gBox.position.y = 0.59;
+    const gStripe = new THREE.Mesh(
+      new THREE.BoxGeometry(GRID_STEP - 0.04, 0.14, 0.18),
+      new THREE.MeshBasicMaterial({ color: 0xe6fff6, transparent: true, opacity: 0.78, depthWrite: false })
+    );
+    gStripe.position.set(0, 1.24, 0.24);
+    this.ghostGroup.add(gBox, gStripe);
+    this.ghostGroup.visible = false;
+    this.scene.add(this.ghostGroup);
+
+    // Fishing bobber, curved line, ripple ring, bite marker
+    this.bobberGroup = new THREE.Group();
+    const bobTop = new THREE.Mesh(
+      new THREE.SphereGeometry(0.11, 10, 8, 0, Math.PI * 2, 0, Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0xe64833, roughness: 0.25 })
+    );
+    const bobBot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.11, 10, 8, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0xf4f9fc, roughness: 0.3 })
+    );
+    this.bobberGroup.add(bobTop, bobBot);
+    this.bobberGroup.visible = false;
+    this.scene.add(this.bobberGroup);
+
+    this.linePositions = new Float32Array(12 * 3);
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.BufferAttribute(this.linePositions, 3));
+    this.fishingLine = new THREE.Line(
+      lineGeo,
+      new THREE.LineBasicMaterial({ color: 0xdff2fa, transparent: true, opacity: 0.82 })
+    );
+    this.fishingLine.visible = false;
+    this.scene.add(this.fishingLine);
+
+    this.rippleMesh = new THREE.Mesh(
+      new THREE.RingGeometry(0.22, 0.34, 24),
+      new THREE.MeshBasicMaterial({ color: 0x9ef0ff, transparent: true, opacity: 0.8, side: THREE.DoubleSide })
+    );
+    this.rippleMesh.rotation.x = -Math.PI / 2;
+    this.rippleMesh.position.y = 0.045;
+    this.rippleMesh.visible = false;
+    this.scene.add(this.rippleMesh);
+
+    this.biteMarker = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.22, 0),
+      new THREE.MeshBasicMaterial({ color: 0xffe066 })
+    );
+    this.biteMarker.visible = false;
+    this.scene.add(this.biteMarker);
+
+    this.resetWorld('TITLE_MENU');
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    this.bindEvents();
+    this.startLoop();
+  }
+
+  private buildEnvironment(): void {
+    // Shared ground & rock PBR materials updated per level theme
+    this.iceMat = new THREE.MeshPhysicalMaterial({
+      map: this.textures.iceColor,
+      roughnessMap: this.textures.iceRoughness,
+      roughness: 0.32,
+      metalness: 0.08,
+      clearcoat: 0.68,
+      clearcoatRoughness: 0.22,
+    });
+    this.snowMat = new THREE.MeshStandardMaterial({
+      map: this.textures.snowColor,
+      color: 0xd0e3ee,
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+    this.rockMat = new THREE.MeshStandardMaterial({ color: 0x263542, roughness: 0.9, metalness: 0.06 });
+
+    // Container holding all per-level terrain, biome props, camp landmarks, and horizon scenery
+    this.scene.add(this.envGroup);
+
+    // 360° curving Aurora Borealis ribbons high in the arctic night sky
+    for (let i = 0; i < 2; i++) {
+      const geo = new THREE.CylinderGeometry(36 + i * 8, 36 + i * 8, 12, 48, 1, true, i * 1.4, Math.PI * 1.2);
+      const mat = new THREE.MeshBasicMaterial({
+        map: this.textures.aurora,
+        transparent: true,
+        opacity: 0.22,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.y = 19 + i * 3;
+      this.scene.add(mesh);
+      this.auroraMeshes.push(mesh);
+    }
+
+    // Drifting 3D snowfall particle cloud
+    const snowCount = 340;
+    this.snowPositions = new Float32Array(snowCount * 3);
+    this.snowVel = new Float32Array(snowCount * 2);
+    for (let i = 0; i < snowCount; i++) {
+      this.snowPositions[i * 3] = (Math.random() - 0.5) * 44;
+      this.snowPositions[i * 3 + 1] = Math.random() * 18;
+      this.snowPositions[i * 3 + 2] = (Math.random() - 0.5) * 44;
+      this.snowVel[i * 2] = 0.8 + Math.random() * 1.2; // fall speed
+      this.snowVel[i * 2 + 1] = Math.random() * Math.PI * 2; // sway phase
+    }
+    const snowGeo = new THREE.BufferGeometry();
+    snowGeo.setAttribute('position', new THREE.BufferAttribute(this.snowPositions, 3));
+    const snowPointMat = new THREE.PointsMaterial({
+      color: 0xeaf6ff,
+      size: 0.16,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+    });
+    this.snowPoints = new THREE.Points(snowGeo, snowPointMat);
+    this.scene.add(this.snowPoints);
+  }
+
+  private loadBest(): { bestNights: number; bestFish: number } {
+    try {
+      const raw = localStorage.getItem(BEST_SCORE_KEY);
+      if (!raw) return { bestNights: 0, bestFish: 0 };
+      const p = JSON.parse(raw) as { bestNights?: number; bestFish?: number };
+      return { bestNights: Number(p.bestNights) || 0, bestFish: Number(p.bestFish) || 0 };
+    } catch {
+      return { bestNights: 0, bestFish: 0 };
+    }
+  }
+
+  private saveBest(): void {
+    try {
+      this.stats.bestNights = Math.max(this.stats.bestNights, this.stats.nightsSurvived);
+      this.stats.bestFish = Math.max(this.stats.bestFish, this.stats.fishCaught);
+      localStorage.setItem(BEST_SCORE_KEY, JSON.stringify({ bestNights: this.stats.bestNights, bestFish: this.stats.bestFish }));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private loadCharacter(): CharacterGender {
+    try {
+      const raw = localStorage.getItem(CHARACTER_STORAGE_KEY);
+      return raw === 'woman' ? 'woman' : 'man';
+    } catch {
+      return 'man';
+    }
+  }
+
+  private saveCharacter(gender: CharacterGender): void {
+    try {
+      localStorage.setItem(CHARACTER_STORAGE_KEY, gender);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private applyLevelTheme(level: LevelConfig): void {
+    const th = level.theme;
+    this.lakeRadius = level.lakeRadius;
+    this.fog.density = th.fogDensity;
+    this.iceMat.color.setHex(th.iceTintHex);
+    this.snowMat.color.setHex(th.snowTintHex);
+    this.rockMat.color.setHex(th.rockTintHex);
+    this.hemiLight.color.setHex(th.hemiSkyHex);
+    this.keyLight.color.setHex(th.keyLightHex);
+    this.rimLight.color.setHex(th.rimLightHex);
+    if (this.auroraMeshes[0]) {
+      (this.auroraMeshes[0].material as THREE.MeshBasicMaterial).color.setHex(th.auroraHex);
+    }
+    if (this.auroraMeshes[1]) {
+      (this.auroraMeshes[1].material as THREE.MeshBasicMaterial).color.setHex(th.auroraSecondaryHex);
+    }
+  }
+
+  private rebuildEnvironmentForLevel(level: LevelConfig): void {
+    // Dispose old biome geometry/materials cleanly (never touching shared textures or materials)
+    while (this.envGroup.children.length > 0) {
+      const child = this.envGroup.children[0];
+      this.envGroup.remove(child);
+      child.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh) {
+          obj.geometry.dispose();
+          const m = obj.material;
+          if (m !== this.iceMat && m !== this.snowMat && m !== this.rockMat) {
+            if (Array.isArray(m)) m.forEach((mat) => mat.dispose());
+            else m.dispose();
+          }
+        }
+      });
+    }
+    this.landmarkColliders = [];
+    this.builtEnvLevelId = level.id;
+
+    const rLake = level.lakeRadius;
+    const biome = level.biome;
+
+    // Distinct arena ground silhouette per biome (smooth circle, octagon canyon, jagged glacier, obsidian caldera, summit hex)
+    const segs =
+      biome === 'canyon' ? 8 : biome === 'glacier' ? 12 : biome === 'volcanic' ? 10 : biome === 'summit' ? 6 : 64;
+    const lake = new THREE.Mesh(new THREE.CircleGeometry(rLake + 10, segs), this.iceMat);
+    lake.rotation.x = -Math.PI / 2;
+    lake.receiveShadow = true;
+    this.envGroup.add(lake);
+
+    const shoreRing = new THREE.Mesh(new THREE.RingGeometry(rLake + 2.4, 92, segs), this.snowMat);
+    shoreRing.rotation.x = -Math.PI / 2;
+    shoreRing.position.y = 0.04;
+    shoreRing.receiveShadow = true;
+    this.envGroup.add(shoreRing);
+
+    // Subtle colored ground ring marker framing the camp boundary
+    const edgeColor =
+      biome === 'volcanic' ? 0xff5a26 : biome === 'glacier' ? 0x5ae2ff : biome === 'canyon' ? 0x9b7cff : biome === 'summit' ? 0xffd25a : 0xa6e3f7;
+    const borderRing = new THREE.Mesh(
+      new THREE.RingGeometry(rLake + 0.1, rLake + 0.65, segs),
+      new THREE.MeshBasicMaterial({ color: edgeColor, transparent: true, opacity: biome === 'volcanic' ? 0.34 : 0.18, depthWrite: false })
+    );
+    borderRing.rotation.x = -Math.PI / 2;
+    borderRing.position.y = 0.055;
+    this.envGroup.add(borderRing);
+
+    // Biome-specific outer horizon architecture
+    if (biome === 'lake') {
+      // Cozy classic snowbanks, rounded peaks, and dense snowy pine forest
+      for (let i = 0; i < 26; i++) {
+        const a = (i / 26) * Math.PI * 2 + (Math.random() - 0.5) * 0.12;
+        const dist = rLake + 3.8 + Math.random() * 2.2;
+        const mound = new THREE.Mesh(new THREE.SphereGeometry(2.8 + Math.random() * 1.6, 10, 8), this.snowMat);
+        mound.scale.set(1.4, 0.42 + Math.random() * 0.25, 1.2);
+        mound.position.set(Math.cos(a) * dist, -0.1, Math.sin(a) * dist);
+        mound.receiveShadow = true;
+        this.envGroup.add(mound);
+      }
+      for (let i = 0; i < 22; i++) {
+        const a = (i / 22) * Math.PI * 2 + (Math.random() - 0.5) * 0.15;
+        const dist = rLake + 13 + Math.random() * 9;
+        const h = 8 + Math.random() * 12;
+        const r = 6 + Math.random() * 5;
+        const peak = new THREE.Mesh(new THREE.ConeGeometry(r, h, 6), this.rockMat);
+        peak.position.set(Math.cos(a) * dist, h * 0.42, Math.sin(a) * dist);
+        peak.rotation.y = Math.random() * Math.PI;
+        this.envGroup.add(peak);
+        const cap = new THREE.Mesh(new THREE.ConeGeometry(r * 0.52, h * 0.44, 6), this.snowMat);
+        cap.position.set(Math.cos(a) * dist, h * 0.72, Math.sin(a) * dist);
+        cap.rotation.y = peak.rotation.y;
+        this.envGroup.add(cap);
+      }
+      this.addPineRing(rLake, 64, 0.47, 0.22);
+    } else if (biome === 'canyon') {
+      // Dramatic flat-topped hexagonal basalt columns & windswept purple pines
+      for (let i = 0; i < 32; i++) {
+        const a = (i / 32) * Math.PI * 2 + (Math.random() - 0.5) * 0.1;
+        const dist = rLake + 5.2 + Math.random() * 8;
+        const h = 6 + Math.random() * 13;
+        const r = 2.2 + Math.random() * 2.4;
+        const col = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.92, r, h, 6), this.rockMat);
+        col.position.set(Math.cos(a) * dist, h * 0.46, Math.sin(a) * dist);
+        col.rotation.y = Math.random() * Math.PI;
+        this.envGroup.add(col);
+        const cap = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.92, r * 0.92, 0.45, 6), this.snowMat);
+        cap.position.set(Math.cos(a) * dist, h * 0.94, Math.sin(a) * dist);
+        cap.rotation.y = col.rotation.y;
+        this.envGroup.add(cap);
+      }
+      this.addPineRing(rLake, 24, 0.68, 0.2);
+    } else if (biome === 'glacier') {
+      // Pure polar amphitheater of towering translucent crystalline icebergs (zero trees!)
+      const bergMat = new THREE.MeshPhysicalMaterial({
+        color: 0x70deff,
+        emissive: new THREE.Color(0x115270),
+        emissiveIntensity: 0.28,
+        roughness: 0.16,
+        metalness: 0.08,
+        clearcoat: 0.85,
+        transparent: true,
+        opacity: 0.88,
+      });
+      for (let i = 0; i < 34; i++) {
+        const a = (i / 34) * Math.PI * 2 + (Math.random() - 0.5) * 0.1;
+        const dist = rLake + 5.0 + Math.random() * 10;
+        const h = 7 + Math.random() * 15;
+        const r = 2.6 + Math.random() * 3.8;
+        const spire = new THREE.Mesh(new THREE.ConeGeometry(r, h, 5), i % 3 === 0 ? this.snowMat : bergMat);
+        spire.position.set(Math.cos(a) * dist, h * 0.42, Math.sin(a) * dist);
+        spire.rotation.set((Math.random() - 0.5) * 0.25, Math.random() * Math.PI, (Math.random() - 0.5) * 0.25);
+        this.envGroup.add(spire);
+      }
+    } else if (biome === 'volcanic') {
+      // Obsidian caldera walls with glowing geothermal magma fissures ringing the pass
+      const lavaMat = new THREE.MeshBasicMaterial({ color: 0xff5a1f, transparent: true, opacity: 0.85 });
+      for (let i = 0; i < 28; i++) {
+        const a = (i / 28) * Math.PI * 2 + (Math.random() - 0.5) * 0.1;
+        const dist = rLake + 6.5 + Math.random() * 9;
+        const h = 9 + Math.random() * 15;
+        const r = 4.2 + Math.random() * 3.8;
+        const crag = new THREE.Mesh(new THREE.ConeGeometry(r, h, 5), this.rockMat);
+        crag.position.set(Math.cos(a) * dist, h * 0.44, Math.sin(a) * dist);
+        crag.rotation.y = Math.random() * Math.PI;
+        this.envGroup.add(crag);
+        if (i % 3 === 0) {
+          const seam = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.12, 4.2), lavaMat);
+          seam.position.set(Math.cos(a) * (rLake + 3.2), 0.08, Math.sin(a) * (rLake + 3.2));
+          seam.rotation.y = -a + Math.PI / 2;
+          this.envGroup.add(seam);
+        }
+      }
+    } else {
+      // Frost King Summit: colossal alpine granite spires & ancient stone arch ring framing the arena
+      const runeMat = new THREE.MeshBasicMaterial({ color: 0xffd56a, transparent: true, opacity: 0.68 });
+      for (let i = 0; i < 20; i++) {
+        const a = (i / 20) * Math.PI * 2;
+        const dist = rLake + 8.5 + (i % 2) * 5.5;
+        const h = 14 + Math.random() * 14;
+        const r = 4.2 + Math.random() * 3.2;
+        const spire = new THREE.Mesh(new THREE.ConeGeometry(r, h, 4), this.rockMat);
+        spire.position.set(Math.cos(a) * dist, h * 0.44, Math.sin(a) * dist);
+        spire.rotation.y = Math.random() * Math.PI;
+        this.envGroup.add(spire);
+        if (i % 4 === 0) {
+          const monolith = new THREE.Mesh(new THREE.BoxGeometry(1.4, 6.2, 1.4), this.rockMat);
+          monolith.position.set(Math.cos(a) * (rLake + 2.8), 3.1, Math.sin(a) * (rLake + 2.8));
+          monolith.rotation.y = -a;
+          const glow = new THREE.Mesh(new THREE.BoxGeometry(0.32, 3.6, 1.48), runeMat);
+          glow.position.copy(monolith.position);
+          glow.rotation.y = -a;
+          this.envGroup.add(monolith, glow);
+        }
+      }
+    }
+
+    // Place level-unique playable landmarks inside the arena and register colliders
+    for (const lm of level.landmarks) {
+      const obj = createLandmarkModel(this.textures, lm.kind, lm.scale ?? 1);
+      obj.position.set(lm.x, 0, lm.z);
+      this.envGroup.add(obj);
+      const rCol = (lm.kind === 'cairn' ? 0.8 : 1.08) * (lm.scale ?? 1);
+      this.landmarkColliders.push({ x: lm.x, z: lm.z, r: rCol });
+    }
+  }
+
+  private addPineRing(rLake: number, treeCount: number, hueBase: number, lightBase: number): void {
+    const trunkGeo = new THREE.CylinderGeometry(0.16, 0.24, 1.35, 6);
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x453122, roughness: 0.9 });
+    const pineGeo = new THREE.ConeGeometry(1.15, 2.8, 7);
+    const pineMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 });
+    const snowCapGeo = new THREE.ConeGeometry(0.68, 1.15, 7);
+
+    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
+    const foliageLow = new THREE.InstancedMesh(pineGeo, pineMat, treeCount);
+    const foliageTop = new THREE.InstancedMesh(snowCapGeo, this.snowMat, treeCount);
+    trunks.castShadow = !this.isSoftwareGl;
+    foliageLow.castShadow = !this.isSoftwareGl;
+    foliageLow.receiveShadow = true;
+
+    for (let i = 0; i < treeCount; i++) {
+      const a = (i / treeCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.1;
+      const dist = rLake + 4.8 + Math.random() * 6.5;
+      const s = 0.82 + Math.random() * 0.48;
+      const x = Math.cos(a) * dist;
+      const z = Math.sin(a) * dist;
+
+      _quat.setFromEuler(_euler.set(0, Math.random() * Math.PI * 2, 0));
+      _mat4.compose(_v1.set(x, 0.68 * s, z), _quat, _scale.set(s, s, s));
+      trunks.setMatrixAt(i, _mat4);
+
+      _mat4.compose(_v1.set(x, 2.35 * s, z), _quat, _scale.set(s, s, s));
+      foliageLow.setMatrixAt(i, _mat4);
+      _color.setHSL(hueBase + (Math.random() - 0.5) * 0.04, 0.3, lightBase + Math.random() * 0.08);
+      foliageLow.setColorAt(i, _color);
+
+      _mat4.compose(_v1.set(x, 3.2 * s, z), _quat, _scale.set(s, s, s));
+      foliageTop.setMatrixAt(i, _mat4);
+    }
+    trunks.instanceMatrix.needsUpdate = true;
+    foliageLow.instanceMatrix.needsUpdate = true;
+    foliageTop.instanceMatrix.needsUpdate = true;
+    if (foliageLow.instanceColor) foliageLow.instanceColor.needsUpdate = true;
+    trunks.computeBoundingSphere();
+    foliageLow.computeBoundingSphere();
+    foliageTop.computeBoundingSphere();
+    this.envGroup.add(trunks, foliageLow, foliageTop);
+  }
+
+  private resetWorld(nextMode: GameMode, levelId?: number): void {
+    if (levelId !== undefined) {
+      this.currentLevel = getLevelConfig(levelId);
+    }
+    const level = this.currentLevel;
+    this.applyLevelTheme(level);
+    if (this.builtEnvLevelId !== level.id) {
+      this.rebuildEnvironmentForLevel(level);
+    }
+
+    this.mode = nextMode;
+    this.day = 1;
+    this.cycleTime = 4;
+    this.prevPhase = 'DAY';
+    this.bossSpawnedThisLevel = false;
+    this.levelStarsEarned = 0;
+    this.bannerText = nextMode === 'PLAYING' ? `Day 1 — Build your camp before night` : null;
+    this.bannerKey = nextMode === 'PLAYING' ? 'dayStart' : null;
+    this.bannerDay = 1;
+    this.bannerTimer = nextMode === 'PLAYING' ? 3.5 : 0;
+    this.gameOverReason = null;
+    this.gameOverReasonKey = null;
+
+    // Clear existing dynamic objects
+    for (const s of this.structures) this.scene.remove(s.group);
+    for (const n of this.nodes) this.scene.remove(n.group);
+    for (const sm of this.snowmen) this.scene.remove(sm.rig.root);
+    for (const fd of this.fishDrops) this.scene.remove(fd.mesh);
+    for (const pt of this.particles) this.scene.remove(pt.mesh);
+    for (const db of this.debris) {
+      this.scene.remove(db.mesh);
+      db.mesh.geometry.dispose();
+      (db.mesh.material as THREE.Material).dispose();
+    }
+    for (const fm of this.family) {
+      this.scene.remove(fm.rig.root);
+      disposeObject3D(fm.rig.root);
+    }
+    this.structures = [];
+    this.nodes = [];
+    this.snowmen = [];
+    this.fishDrops = [];
+    this.particles = [];
+    this.debris = [];
+    this.family = [];
+
+    this.inventory = { ...level.startInventory };
+    this.selectedTool = 'act';
+    this.buildRotationStep = 0;
+    this.torchLit = false;
+    this.torchFuel = 0;
+    this.wolfHowlTimer = 8;
+    this.pHp = 100;
+    this.pWarmth = 100;
+    this.pSitting = true;
+    this.px = level.playerStart.x;
+    this.pz = level.playerStart.z;
+    this.pFacing = Math.atan2(level.playerStart.faceX - this.px, level.playerStart.faceZ - this.pz);
+    this.snowmanSpawnTimer = 3.2;
+
+    const best = this.loadBest();
+    this.stats = {
+      nightsSurvived: 0,
+      fishCaught: 0,
+      blocksBuilt: 0,
+      snowmenMelted: 0,
+      bestNights: best.bestNights,
+      bestFish: best.bestFish,
+    };
+
+    // Place level-specific camp layout
+    let firstHole: Structure3D | null = null;
+    for (const st of level.structures) {
+      const gx = Math.round(st.x / GRID_STEP);
+      const gz = Math.round(st.z / GRID_STEP);
+      const s = this.addStructure(
+        st.type,
+        gx,
+        gz,
+        st.x,
+        st.z,
+        st.hp ?? (st.type === 'tent' ? 250 : st.type === 'ice_block' ? 150 : st.type === 'ice_hole' ? 140 : 95),
+        st.fuel,
+        st.rotY
+      );
+      if (st.type === 'ice_hole' && !firstHole) firstHole = s;
+    }
+
+    // Place level-specific resource nodes across all 360° quadrants
+    for (const p of level.nodes) {
+      const group =
+        p.type === 'snow'
+          ? createSnowNodeModel(this.textures)
+          : p.type === 'ice'
+            ? createIceNodeModel(this.textures)
+            : createWoodNodeModel(this.textures);
+      group.position.set(p.x, 0, p.z);
+      group.rotation.y = Math.random() * Math.PI * 2;
+      this.scene.add(group);
+      this.nodes.push({
+        id: this.nextId++,
+        type: p.type,
+        x: p.x,
+        z: p.z,
+        amount: 4,
+        maxAmount: 4,
+        respawnTimer: 0,
+        shake: 0,
+        group,
+      });
+    }
+
+    // Line already floating calmly in the first ice hole on arrival
+    if (firstHole) {
+      this.fishingActive = true;
+      this.fishingHoleId = firstHole.id;
+      this.fishingPhase = 'waiting';
+      this.fishingTimer = 4.2;
+    } else {
+      this.fishingActive = false;
+      this.fishingHoleId = null;
+      this.fishingPhase = 'idle';
+    }
+
+    // Spawn cozy camp family (opposite-gender spouse + young girl)
+    this.spawnFamily();
+
+    this.camper.root.position.set(this.px, 0, this.pz);
+    this.lastCamTarget.set(0.2, 0.9, 0.6);
+    this.controls.target.copy(this.lastCamTarget);
+    this.camera.position.set(nextMode === 'TITLE_MENU' ? 7.2 : 7.8, nextMode === 'TITLE_MENU' ? 5.4 : 6.2, nextMode === 'TITLE_MENU' ? 9.6 : 10.2);
+    this.controls.update();
+
+    this.emitHud(true);
+  }
+
+  private addStructure(
+    type: StructureType,
+    gx: number,
+    gz: number,
+    x: number,
+    z: number,
+    hp: number,
+    fuel?: number,
+    customRotationY?: number
+  ): Structure3D {
+    let group: THREE.Group;
+    let campfire: CampfireRig | undefined;
+    let tent: TentRig | undefined;
+
+    if (type === 'tent') {
+      tent = createCampHomeModel(this.textures, this.currentLevel.campStyle);
+      group = tent.root;
+    } else if (type === 'campfire') {
+      campfire = createCampfireModel(this.textures);
+      group = campfire.root;
+    } else if (type === 'snow_wall') {
+      group = createSnowWallModel(this.textures);
+      group.rotation.y = customRotationY ?? Math.atan2(x, z);
+    } else if (type === 'ice_block') {
+      group = createIceBlockModel(this.textures);
+      group.rotation.y = customRotationY ?? Math.atan2(x, z);
+    } else {
+      group = createIceHoleModel(this.textures);
+    }
+
+    group.position.set(x, 0, z);
+    this.scene.add(group);
+    const s: Structure3D = {
+      id: this.nextId++,
+      type,
+      gx,
+      gz,
+      x,
+      z,
+      hp,
+      maxHp: hp,
+      fuel: type === 'campfire' ? (fuel ?? 88) : undefined,
+      hitFlash: 0,
+      placePop: 1,
+      group,
+      campfire,
+      tent,
+    };
+    this.structures.push(s);
+    return s;
+  }
+
+  // ==================== PUBLIC CONTROLS ====================
+
+  public startGame(levelId?: number): void {
+    sound.unlock();
+    sound.playIgnite();
+    this.resetWorld('PLAYING', levelId ?? this.currentLevel.id);
+  }
+
+  public previewLevel(levelId: number): void {
+    this.resetWorld('TITLE_MENU', levelId);
+  }
+
+  public returnToTitle(): void {
+    this.resetWorld('TITLE_MENU', this.currentLevel.id);
+  }
+
+  public setTourPaused(paused: boolean): void {
+    this.tourPaused = paused;
+    this.joyX = 0;
+    this.joyY = 0;
+    this.emitHud(true);
+  }
+
+  public setTitleStartBlocked(blocked: boolean): void {
+    this.titleStartBlocked = blocked;
+  }
+
+  public setCharacter(gender: CharacterGender): void {
+    if (this.character === gender) return;
+    this.character = gender;
+    this.saveCharacter(gender);
+    const oldRoot = this.camper.root;
+    const prevPos = oldRoot.position.clone();
+    const prevRotY = oldRoot.rotation.y;
+    this.scene.remove(oldRoot);
+    disposeObject3D(oldRoot);
+
+    this.camper = createCamperModel(this.textures, gender);
+    this.camper.root.position.copy(prevPos);
+    this.camper.root.rotation.y = prevRotY;
+    this.scene.add(this.camper.root);
+    // Update spouse role immediately to match the selected character
+    this.spawnFamily();
+    this.spawnBurst(this.px, 1.0, this.pz, gender === 'woman' ? 0x9ce3ff : 0xf7cf6c, 8, 1.9);
+    this.emitHud(true);
+  }
+
+  private spawnFamily(): void {
+    for (const fm of this.family) {
+      this.scene.remove(fm.rig.root);
+      disposeObject3D(fm.rig.root);
+    }
+    this.family = [];
+
+    const tent = this.structures.find((s) => s.type === 'tent');
+    const baseX = tent ? tent.x + 2.35 : 0.4;
+    const baseZ = tent ? tent.z : -1.2;
+    const spouseRole: FamilyRole = this.character === 'man' ? 'wife' : 'husband';
+    const roles: Array<{ role: FamilyRole; ox: number; oz: number }> = [
+      { role: spouseRole, ox: 0.25, oz: -1.15 },
+      { role: 'girl', ox: 0.95, oz: 1.05 },
+    ];
+
+    for (const entry of roles) {
+      const rig = createFamilyMemberModel(this.textures, entry.role);
+      const sx = baseX + entry.ox;
+      const sz = baseZ + entry.oz;
+      rig.root.position.set(sx, 0, sz);
+      this.scene.add(rig.root);
+      this.family.push({
+        role: entry.role,
+        rig,
+        x: sx,
+        z: sz,
+        targetX: sx,
+        targetZ: sz,
+        facing: Math.atan2(this.px - sx, this.pz - sz),
+        walkPhase: 0,
+        waitTimer: 1.2 + Math.random() * 2.2,
+        enterProgress: 0,
+        waveTimer: entry.role === 'girl' ? 2.5 : 4.2,
+      });
+    }
+  }
+
+  /**
+   * Returns only the single closest living snowman within tight melee reach.
+   * Prefers snowmen in front of the player so swings never damage distant enemies across camp.
+   */
+  private findNearestSnowmanInReach(maxDist: number): Snowman3D | null {
+    let best: Snowman3D | null = null;
+    let bestScore = Infinity;
+    const fx = Math.sin(this.pFacing);
+    const fz = Math.cos(this.pFacing);
+
+    for (const s of this.snowmen) {
+      if (s.melting > 0) continue;
+      const dx = s.x - this.px;
+      const dz = s.z - this.pz;
+      const d = Math.hypot(dx, dz);
+      // Account for larger brute/boss body radius slightly, capped tightly
+      const bodyBonus = s.variant === 'boss' ? 0.55 : s.variant === 'brute' ? 0.25 : 0;
+      if (d > maxDist + bodyBonus) continue;
+
+      // Require enemies beyond close point-blank range (1.35u) to be roughly in front arc (~140° cone)
+      if (d > 1.35) {
+        const dot = (dx * fx + dz * fz) / d;
+        if (dot < -0.15) continue;
+      }
+
+      if (d < bestScore) {
+        bestScore = d;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  public triggerAttack(): void {
+    if (this.mode !== 'PLAYING' || this.tourPaused) return;
+    sound.unlock();
+    if (this.attackCooldownTimer > 0) return;
+    this.pSitting = false;
+    this.swingTimer = 0.28;
+    this.attackCooldownTimer = this.attackCooldownDuration;
+
+    // Hit ONLY the closest nearby snowman within tight melee reach
+    const sm = this.findNearestSnowmanInReach(MELEE_RANGE);
+    if (sm) {
+      this.hitSnowman(sm);
+      return;
+    }
+
+    // Or chop a nearby resource node!
+    const node = this.nodes.find((n) => n.amount > 0 && dist2(this.px, this.pz, n.x, n.z) < 2.65);
+    if (node) {
+      this.gatherNode(node);
+      return;
+    }
+
+    // Crisp visual swing & frost/fire burst right in front of the player
+    if (this.torchLit) {
+      sound.playTorchHit();
+      const fx = this.px + Math.sin(this.pFacing) * 1.15;
+      const fz = this.pz + Math.cos(this.pFacing) * 1.15;
+      this.spawnBurst(fx, 0.95, fz, 0xff9b38, 9, 2.8);
+      this.torchFuel = Math.max(0, this.torchFuel - 1.5);
+      if (this.torchFuel <= 0) this.torchLit = false;
+    } else {
+      sound.playHitSnowman();
+      const fx = this.px + Math.sin(this.pFacing) * 1.1;
+      const fz = this.pz + Math.cos(this.pFacing) * 1.1;
+      this.spawnBurst(fx, 0.9, fz, 0xc7f2ff, 6, 2.0);
+    }
+    this.emitHud(true);
+  }
+
+  public togglePause(): void {
+    if (this.mode === 'PLAYING') {
+      this.mode = 'PAUSED';
+      this.emitHud(true);
+    } else if (this.mode === 'PAUSED') {
+      this.mode = 'PLAYING';
+      this.lastTime = performance.now();
+      this.emitHud(true);
+    }
+  }
+
+  public selectTool(tool: ToolId): void {
+    sound.unlock();
+    if (tool === 'eat') {
+      this.eatFish();
+      return;
+    }
+    this.selectedTool = tool;
+    this.emitHud(true);
+  }
+
+  public rotateBuild(): void {
+    sound.unlock();
+    this.buildRotationStep = (this.buildRotationStep + 1) % 4;
+    sound.playSitToggle(true);
+    this.emitHud(true);
+  }
+
+  public toggleTorch(): void {
+    if (this.mode !== 'PLAYING') return;
+    sound.unlock();
+    if (this.torchLit) {
+      this.torchLit = false;
+      sound.playTorchToggle(false);
+      this.emitHud(true);
+      return;
+    }
+    // Allow taking fire when near a burning campfire or the tent hearth doorway
+    const fire = this.structures.find(
+      (s) =>
+        (s.type === 'campfire' && (s.fuel ?? 0) > 4 && dist2(this.px, this.pz, s.x, s.z) < 4.5) ||
+        (s.type === 'tent' && dist2(this.px, this.pz, s.x, s.z) < 4.6)
+    );
+    if (!fire) {
+      sound.playDeny();
+      return;
+    }
+    this.torchLit = true;
+    this.torchFuel = 100;
+    sound.playTorchToggle(true);
+    this.spawnBurst(this.px, 1.15, this.pz, 0xffaa38, 12, 2.6);
+    this.emitHud(true);
+  }
+
+  public setMoveVector(x: number, y: number): void {
+    this.joyX = clamp(x, -1, 1);
+    this.joyY = clamp(y, -1, 1);
+  }
+
+  public rotateCameraBy(deltaRadians: number): void {
+    this.orbitTargetVel += deltaRadians;
+  }
+
+  public zoomIn(): void {
+    const dir = _v1.subVectors(this.camera.position, this.controls.target);
+    const nextDist = clamp(dir.length() - 2.6, this.controls.minDistance, this.controls.maxDistance);
+    dir.setLength(nextDist);
+    this.camera.position.copy(this.controls.target).add(dir);
+    this.emitHud(true);
+  }
+
+  public zoomOut(): void {
+    const dir = _v1.subVectors(this.camera.position, this.controls.target);
+    const nextDist = clamp(dir.length() + 2.6, this.controls.minDistance, this.controls.maxDistance);
+    dir.setLength(nextDist);
+    this.camera.position.copy(this.controls.target).add(dir);
+    this.emitHud(true);
+  }
+
+  public resetZoom(): void {
+    const dir = _v1.subVectors(this.camera.position, this.controls.target);
+    dir.setLength(13.5);
+    this.camera.position.copy(this.controls.target).add(dir);
+    this.emitHud(true);
+  }
+
+  public toggleSit(): void {
+    if (this.mode !== 'PLAYING') return;
+    sound.unlock();
+    this.pSitting = !this.pSitting;
+    sound.playSitToggle(this.pSitting);
+    this.emitHud(true);
+  }
+
+  public eatFish(): void {
+    if (this.mode !== 'PLAYING') return;
+    sound.unlock();
+    if (this.inventory.fish <= 0) {
+      sound.playDeny();
+      return;
+    }
+    this.inventory.fish -= 1;
+    this.pHp = Math.min(this.pMaxHp, this.pHp + 28);
+    this.pWarmth = Math.min(this.pMaxWarmth, this.pWarmth + 35);
+    sound.playEat();
+    this.spawnBurst(this.px, 1.1, this.pz, 0x9ff0b8, 10, 2.2);
+    this.emitHud(true);
+  }
+
+  public toggleMute(): void {
+    sound.unlock();
+    sound.toggleMute();
+    this.emitHud(true);
+  }
+
+  public triggerPrimaryAction(): void {
+    if (this.mode !== 'PLAYING') return;
+    sound.unlock();
+
+    if (this.selectedTool !== 'act' && this.selectedTool !== 'eat') {
+      const spot = this.getBuildSpotInFront();
+      this.tryPlace(this.selectedTool, spot.gx, spot.gz, spot.x, spot.z);
+      return;
+    }
+
+    // 1. Reel in fish immediately if bite!
+    if (this.fishingActive && this.fishingPhase === 'bite') {
+      this.reelInFish();
+      return;
+    }
+
+    // 2. Whack ONLY the single closest snowman in melee reach
+    const sm = this.findNearestSnowmanInReach(MELEE_RANGE);
+    if (sm) {
+      this.hitSnowman(sm);
+      return;
+    }
+
+    // 3. Cast/pull fishing hole
+    const hole = this.findNearestStructure('ice_hole', 4.2);
+    if (hole) {
+      if (this.fishingActive && this.fishingHoleId === hole.id) {
+        this.fishingActive = false;
+        this.fishingHoleId = null;
+        this.fishingPhase = 'idle';
+      } else {
+        this.castFishing(hole);
+      }
+      this.emitHud(true);
+      return;
+    }
+
+    // 4. Stoke or sit by campfire
+    const fire = this.findNearestStructure('campfire', 3.4);
+    if (fire) {
+      if ((fire.fuel ?? 0) < 78 && this.inventory.wood > 0) {
+        this.inventory.wood -= 1;
+        fire.fuel = Math.min(100, (fire.fuel ?? 0) + 42);
+        sound.playIgnite();
+        this.spawnBurst(fire.x, 0.7, fire.z, 0xffb347, 10, 2.8);
+      } else {
+        this.pSitting = !this.pSitting;
+        this.pFacing = Math.atan2(fire.x - this.px, fire.z - this.pz);
+        sound.playSitToggle(this.pSitting);
+      }
+      this.emitHud(true);
+      return;
+    }
+
+    // 5. Gather nearby resource node
+    const node = this.nodes.find((n) => n.amount > 0 && dist2(this.px, this.pz, n.x, n.z) < 2.9);
+    if (node) {
+      this.gatherNode(node);
+      return;
+    }
+
+    // 6. Toggle cozy sit anywhere else
+    this.pSitting = !this.pSitting;
+    sound.playSitToggle(this.pSitting);
+    this.emitHud(true);
+  }
+
+  private getBuildSpotInFront(): { gx: number; gz: number; x: number; z: number } {
+    const rawX = this.px + Math.sin(this.pFacing) * 2.4;
+    const rawZ = this.pz + Math.cos(this.pFacing) * 2.4;
+    const gx = Math.round(rawX / GRID_STEP);
+    const gz = Math.round(rawZ / GRID_STEP);
+    return { gx, gz, x: gx * GRID_STEP, z: gz * GRID_STEP };
+  }
+
+  private canPlace(tool: Exclude<ToolId, 'act' | 'eat'>, x: number, z: number): boolean {
+    if (!canAfford(this.inventory, BUILD_RECIPES[tool].cost)) return false;
+    if (Math.hypot(x, z) > this.lakeRadius - 1.4) return false;
+    for (const s of this.structures) {
+      if (dist2(x, z, s.x, s.z) < (s.type === 'tent' ? 2.5 : 1.55)) return false;
+    }
+    if ((tool === 'snow_wall' || tool === 'ice_block') && dist2(x, z, this.px, this.pz) < 1.3) return false;
+    for (const n of this.nodes) {
+      if (n.amount > 0 && dist2(x, z, n.x, n.z) < 1.65) return false;
+    }
+    for (const lm of this.landmarkColliders) {
+      if (dist2(x, z, lm.x, lm.z) < lm.r + 1.0) return false;
+    }
+    return true;
+  }
+
+  private tryPlace(tool: Exclude<ToolId, 'act' | 'eat'>, gx: number, gz: number, x: number, z: number): void {
+    if (!this.canPlace(tool, x, z)) {
+      sound.playDeny();
+      return;
+    }
+    const r = BUILD_RECIPES[tool];
+    this.inventory.snow -= r.cost.snow ?? 0;
+    this.inventory.ice -= r.cost.ice ?? 0;
+    this.inventory.wood -= r.cost.wood ?? 0;
+    const rotY =
+      tool === 'snow_wall' || tool === 'ice_block'
+        ? this.buildRotationStep * (Math.PI / 4)
+        : undefined;
+    this.addStructure(tool, gx, gz, x, z, r.hp, undefined, rotY);
+    this.stats.blocksBuilt += 1;
+    this.pFacing = Math.atan2(x - this.px, z - this.pz);
+    if (tool === 'snow_wall') {
+      sound.playBuildSnow();
+      this.spawnBurst(x, 0.7, z, 0xe8f4fc, 10, 2.6);
+    } else if (tool === 'ice_block') {
+      sound.playBuildIce();
+      this.spawnBurst(x, 0.7, z, 0x9ce3ff, 10, 2.8);
+    } else if (tool === 'campfire') {
+      sound.playIgnite();
+      this.spawnBurst(x, 0.5, z, 0xffb347, 12, 2.8);
+    } else {
+      sound.playBuildIce();
+      this.spawnBurst(x, 0.15, z, 0xa8f0ff, 12, 2.6);
+    }
+    // Automatically deselect the building tool after placing on land
+    this.selectedTool = 'act';
+    this.emitHud(true);
+  }
+
+  private castFishing(hole: Structure3D): void {
+    this.fishingActive = true;
+    this.fishingHoleId = hole.id;
+    this.fishingPhase = 'waiting';
+    this.fishingTimer = 2.4 + Math.random() * 2.6;
+    this.pFacing = Math.atan2(hole.x - this.px, hole.z - this.pz);
+    sound.playCast();
+  }
+
+  private reelInFish(): void {
+    const hole = this.structures.find((s) => s.id === this.fishingHoleId);
+    if (hole) {
+      const fish = createFishModel();
+      fish.position.set(hole.x, 0.2, hole.z);
+      this.scene.add(fish);
+      const dx = this.px - hole.x;
+      const dz = this.pz - hole.z;
+      const d = Math.hypot(dx, dz) || 1;
+      this.fishDrops.push({
+        mesh: fish,
+        x: hole.x,
+        y: 0.25,
+        z: hole.z,
+        vx: (dx / d) * 1.6,
+        vy: 5.4,
+        vz: (dz / d) * 1.6,
+        life: 0,
+        maxLife: 2.6,
+      });
+      this.spawnBurst(hole.x, 0.2, hole.z, 0xc7f5ff, 12, 3.0);
+    }
+    this.inventory.fish += 1;
+    this.stats.fishCaught += 1;
+    this.saveBest();
+    sound.playCatchFish();
+    this.fishingPhase = 'waiting';
+    this.fishingTimer = 2.8 + Math.random() * 2.8;
+    this.emitHud(true);
+  }
+
+  private gatherNode(node: ResourceNode3D): void {
+    this.pSitting = false;
+    this.pFacing = Math.atan2(node.x - this.px, node.z - this.pz);
+    node.amount -= 1;
+    node.shake = 1;
+    const gain = node.type === 'snow' ? 2 : 1;
+    this.inventory[node.type] += gain;
+    sound.playGather(node.type);
+    const col = node.type === 'ice' ? 0x9ce3ff : node.type === 'snow' ? 0xf2f9fc : 0xb88154;
+    this.spawnBurst(node.x, 0.65, node.z, col, 9, 2.5);
+    if (node.amount <= 0) node.group.visible = false;
+    this.emitHud(true);
+  }
+
+  private hitSnowman(sm: Snowman3D): void {
+    this.pSitting = false;
+    const dx = sm.x - this.px;
+    const dz = sm.z - this.pz;
+    const d = Math.hypot(dx, dz) || 1;
+    this.pFacing = Math.atan2(dx, dz);
+    this.swingTimer = 0.28;
+    this.attackCooldownTimer = this.attackCooldownDuration;
+
+    const usingFire = this.torchLit && this.torchFuel > 0;
+    const dmg = usingFire ? 44 : 28;
+    const knock = usingFire ? 10.4 : 8.2;
+    sm.hp -= dmg;
+    sm.hitFlash = 1;
+    sm.knockVx = (dx / d) * knock;
+    sm.knockVz = (dz / d) * knock;
+    if (usingFire) {
+      sound.playTorchHit();
+      this.spawnBurst(sm.x, 1.25, sm.z, 0xff8c26, 16, 4.2);
+      this.spawnBurst(sm.x, 1.2, sm.z, 0xffe082, 8, 3.2);
+      this.torchFuel = Math.max(0, this.torchFuel - 4);
+      if (this.torchFuel <= 0) this.torchLit = false;
+    } else {
+      sound.playHitSnowman();
+      this.spawnBurst(sm.x, 1.2, sm.z, 0xe4f3fa, 14, 3.6);
+    }
+    this.shakeTimer = usingFire ? 0.17 : 0.12;
+
+    if (sm.hp <= 0) {
+      this.destroySnowman(sm, dx / d, dz / d, true);
+      this.stats.snowmenMelted += 1;
+      this.inventory.snow += 2;
+      if (Math.random() < 0.6) this.inventory.ice += 1;
+      this.shakeTimer = 0.24;
+      sound.playSnowmanMelt();
+    }
+    this.emitHud(true);
+  }
+
+  private destroySnowman(sm: Snowman3D, pushX: number, pushZ: number, removeFromList: boolean): void {
+    const scale = sm.variant === 'boss' ? 1.52 : sm.variant === 'brute' ? 1.24 : sm.variant === 'stalker' ? 0.94 : 1.0;
+    const bodyHex =
+      sm.variant === 'boss' ? 0xc4e3fa : sm.variant === 'brute' ? 0xa4d4f0 : sm.variant === 'stalker' ? 0xd6cff0 : 0xdeeff7;
+    const iceHex =
+      sm.variant === 'boss' ? 0x7be0ff : sm.variant === 'brute' ? 0x6cc4ee : sm.variant === 'stalker' ? 0xb58df0 : 0x93dcf7;
+    const hatHex = sm.variant === 'boss' ? 0xffc845 : 0x222933;
+
+    const addPiece = (
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      ox: number,
+      oy: number,
+      oz: number,
+      speed: number,
+      up: number,
+      groundY: number
+    ) => {
+      if (this.debris.length > 72) {
+        geo.dispose();
+        mat.dispose();
+        return;
+      }
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(sm.x + ox * scale, oy * scale, sm.z + oz * scale);
+      mesh.castShadow = !this.isSoftwareGl;
+      this.scene.add(mesh);
+
+      const angle = Math.random() * Math.PI * 2;
+      this.debris.push({
+        mesh,
+        vx: Math.cos(angle) * speed + pushX * (2.6 + Math.random() * 1.4),
+        vy: up + Math.random() * 2.2,
+        vz: Math.sin(angle) * speed + pushZ * (2.6 + Math.random() * 1.4),
+        rx: (Math.random() - 0.5) * 14,
+        ry: (Math.random() - 0.5) * 14,
+        rz: (Math.random() - 0.5) * 14,
+        gravity: 13.5,
+        groundY: groundY * scale,
+        life: 0,
+        maxLife: 1.4 + Math.random() * 0.75,
+        startScale: 1,
+      });
+    };
+
+    // 3 tumbling snowball body chunks exploding apart
+    addPiece(new THREE.DodecahedronGeometry(0.38 * scale, 1), new THREE.MeshStandardMaterial({ map: this.textures.snowColor, color: bodyHex, roughness: 0.88 }), 0, 0.55, 0, 3.2, 4.2, 0.28);
+    addPiece(new THREE.DodecahedronGeometry(0.28 * scale, 1), new THREE.MeshStandardMaterial({ map: this.textures.snowColor, color: bodyHex, roughness: 0.88 }), 0.14, 1.18, -0.1, 3.8, 5.2, 0.22);
+    addPiece(new THREE.DodecahedronGeometry(0.23 * scale, 1), new THREE.MeshStandardMaterial({ map: this.textures.snowColor, color: bodyHex, roughness: 0.86 }), -0.12, 1.72, 0.08, 4.4, 6.0, 0.19);
+
+    // Extra packed snow fragments
+    for (let i = 0; i < 4; i++) {
+      addPiece(
+        new THREE.DodecahedronGeometry((0.12 + Math.random() * 0.08) * scale, 0),
+        new THREE.MeshStandardMaterial({ color: bodyHex, roughness: 0.9 }),
+        (Math.random() - 0.5) * 0.4,
+        0.9 + Math.random() * 0.8,
+        (Math.random() - 0.5) * 0.4,
+        4.6 + Math.random() * 2.2,
+        4.2,
+        0.1
+      );
+    }
+
+    // 3 shattering ice crystal shards
+    for (let i = 0; i < 3; i++) {
+      addPiece(
+        new THREE.ConeGeometry(0.11 * scale, 0.36 * scale, 4),
+        new THREE.MeshStandardMaterial({ color: iceHex, emissive: new THREE.Color(iceHex), emissiveIntensity: 0.22, roughness: 0.18, metalness: 0.1 }),
+        (Math.random() - 0.5) * 0.5,
+        1.3 + Math.random() * 0.4,
+        (Math.random() - 0.5) * 0.3,
+        4.2 + Math.random() * 2.0,
+        5.5,
+        0.1
+      );
+    }
+
+    // 2 spinning twig branch arms
+    for (const sx of [-1, 1]) {
+      addPiece(
+        new THREE.CylinderGeometry(0.035 * scale, 0.05 * scale, 0.72 * scale, 5),
+        new THREE.MeshStandardMaterial({ map: this.textures.woodGrain, color: 0x422b1b, roughness: 0.92 }),
+        sx * 0.5,
+        1.25,
+        0,
+        3.9,
+        5.0,
+        0.06
+      );
+    }
+
+    // Orange carrot nose flying forward
+    addPiece(
+      new THREE.ConeGeometry(0.06 * scale, 0.32 * scale, 6),
+      new THREE.MeshStandardMaterial({ color: 0xf27d24, roughness: 0.58 }),
+      0,
+      1.72,
+      0.34,
+      4.5,
+      5.6,
+      0.06
+    );
+
+    // Crooked top hat or golden Frost King crown popping high into the air!
+    addPiece(
+      sm.variant === 'boss'
+        ? new THREE.CylinderGeometry(0.32 * scale, 0.26 * scale, 0.24 * scale, 6)
+        : new THREE.CylinderGeometry(0.24 * scale, 0.32 * scale, 0.42 * scale, 8),
+      new THREE.MeshStandardMaterial({ color: hatHex, roughness: sm.variant === 'boss' ? 0.32 : 0.72, metalness: sm.variant === 'boss' ? 0.75 : 0.12 }),
+      0,
+      2.15,
+      0,
+      2.1,
+      7.2,
+      0.22
+    );
+
+    // Crisp shatter burst cloud
+    this.spawnBurst(sm.x, 1.15 * scale, sm.z, 0xe8f6ff, 18, 4.8);
+    this.spawnBurst(sm.x, 1.35 * scale, sm.z, iceHex, 10, 4.2);
+
+    this.scene.remove(sm.rig.root);
+    disposeObject3D(sm.rig.root);
+    if (removeFromList) {
+      const idx = this.snowmen.indexOf(sm);
+      if (idx >= 0) this.snowmen.splice(idx, 1);
+    }
+  }
+
+  private findNearestStructure(type: StructureType, maxDist: number): Structure3D | null {
+    let best: Structure3D | null = null;
+    let bestD = maxDist;
+    for (const s of this.structures) {
+      if (s.type !== type) continue;
+      const d = dist2(this.px, this.pz, s.x, s.z);
+      if (d < bestD) {
+        bestD = d;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  private spawnSnowman(isNight: boolean, forceVariant?: SnowmanVariant): void {
+    const a = Math.random() * Math.PI * 2;
+    const r = this.lakeRadius - 0.9;
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+
+    const e = this.currentLevel.enemies;
+    let variant: SnowmanVariant = forceVariant ?? 'normal';
+    if (!forceVariant) {
+      const roll = Math.random();
+      if (roll < e.bruteChance) variant = 'brute';
+      else if (roll < e.bruteChance + e.stalkerChance) variant = 'stalker';
+    }
+
+    const rig = createSnowmanModel(this.textures, variant);
+    rig.root.position.set(x, 0, z);
+    this.scene.add(rig.root);
+
+    const hpMult = variant === 'boss' ? 2.65 : variant === 'brute' ? 1.55 : variant === 'stalker' ? 0.85 : 1.0;
+    const spdMult = variant === 'boss' ? 0.82 : variant === 'brute' ? 0.86 : variant === 'stalker' ? 1.24 : 1.0;
+    const dmgMult = variant === 'boss' ? 1.65 : variant === 'brute' ? 1.35 : variant === 'stalker' ? 0.95 : 1.0;
+    const hp = Math.round(((isNight ? e.baseHp * 1.15 : e.baseHp) + (this.day - 1) * 10) * hpMult);
+
+    this.snowmen.push({
+      id: this.nextId++,
+      variant,
+      damage: Math.round(e.damage * dmgMult),
+      x,
+      z,
+      hp,
+      maxHp: hp,
+      speed: (e.baseSpeed + Math.min(0.9, (this.day - 1) * 0.14) + (isNight ? 0.2 : 0)) * spdMult,
+      attackCooldown: 0.4,
+      hitFlash: 0,
+      knockVx: 0,
+      knockVz: 0,
+      walkPhase: Math.random() * 6,
+      melting: 0,
+      rig,
+    });
+  }
+
+  private spawnBurst(x: number, y: number, z: number, colorHex: number, count: number, speed: number): void {
+    for (let i = 0; i < count; i++) {
+      if (this.particles.length > 90) break;
+      const mat = new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.92 });
+      const mesh = new THREE.Mesh(this.sharedParticleGeo, mat);
+      mesh.position.set(x, y, z);
+      const a = Math.random() * Math.PI * 2;
+      const sp = (0.35 + Math.random() * 0.7) * speed;
+      const scale = 0.7 + Math.random() * 0.8;
+      mesh.scale.setScalar(scale);
+      this.scene.add(mesh);
+      this.particles.push({
+        mesh,
+        vx: Math.cos(a) * sp,
+        vy: 1.6 + Math.random() * 2.8,
+        vz: Math.sin(a) * sp,
+        gravity: 9.2,
+        life: 0,
+        maxLife: 0.42 + Math.random() * 0.35,
+        startScale: scale,
+      });
+    }
+  }
+
+  private getPhase(): DayPhase {
+    const p = this.cycleTime / CYCLE_DURATION;
+    if (p < DAY_END) return 'DAY';
+    if (p < DUSK_END) return 'DUSK';
+    if (p < NIGHT_END) return 'NIGHT';
+    return 'DAWN';
+  }
+
+  private getPhaseTimeLeft(): number {
+    const phase = this.getPhase();
+    if (phase === 'DAY' || phase === 'DUSK') {
+      return Math.max(0, Math.ceil(CYCLE_DURATION * DUSK_END - this.cycleTime));
+    }
+    if (phase === 'NIGHT') {
+      return Math.max(0, Math.ceil(CYCLE_DURATION * NIGHT_END - this.cycleTime));
+    }
+    return Math.max(0, Math.ceil(CYCLE_DURATION - this.cycleTime));
+  }
+
+  private getDarknessFactor(): number {
+    if (this.mode === 'TITLE_MENU') return 0.46;
+    const p = this.cycleTime / CYCLE_DURATION;
+    if (p < DAY_END) return 0.14;
+    if (p < DUSK_END) return THREE.MathUtils.lerp(0.14, 0.78, (p - DAY_END) / (DUSK_END - DAY_END));
+    if (p < NIGHT_END) return 0.78 + Math.sin(((p - DUSK_END) / (NIGHT_END - DUSK_END)) * Math.PI) * 0.14;
+    return THREE.MathUtils.lerp(0.78, 0.14, (p - NIGHT_END) / (1 - NIGHT_END));
+  }
+
+  private computeActionState(): {
+    label: string;
+    key: HudSnapshot['actionKey'];
+    prompt: string | null;
+    promptKey: HudSnapshot['promptKey'];
+    promptBuildId?: Exclude<ToolId, 'act' | 'eat'>;
+    promptResource?: ResourceType;
+  } {
+    if (this.mode !== 'PLAYING') return { label: 'Act', key: 'act', prompt: null, promptKey: null };
+    if (this.selectedTool !== 'act' && this.selectedTool !== 'eat') {
+      const r = BUILD_RECIPES[this.selectedTool];
+      return {
+        label: 'Place',
+        key: 'place',
+        prompt: `Tap Place or ice for ${r.label}`,
+        promptKey: 'place',
+        promptBuildId: this.selectedTool,
+      };
+    }
+    if (this.fishingActive && this.fishingPhase === 'bite') {
+      return { label: 'Reel!', key: 'reel', prompt: 'Tap Reel to catch fish!', promptKey: 'reel' };
+    }
+    if (this.findNearestSnowmanInReach(MELEE_RANGE + 0.15)) {
+      return { label: 'Hit', key: 'hit', prompt: 'Snowman nearby — tap Hit!', promptKey: 'hit' };
+    }
+    if (this.findNearestStructure('ice_hole', 4.2)) {
+      return {
+        label: this.fishingActive ? 'Pull' : 'Fish',
+        key: this.fishingActive ? 'pull' : 'fish',
+        prompt: this.fishingActive ? 'Waiting for a bite…' : 'Ice hole nearby',
+        promptKey: this.fishingActive ? 'waitingBite' : 'iceHoleNearby',
+      };
+    }
+    const fire = this.findNearestStructure('campfire', 3.4);
+    if (fire) {
+      if ((fire.fuel ?? 0) < 78 && this.inventory.wood > 0) {
+        return { label: 'Stoke', key: 'stoke', prompt: 'Stoke fire (1 Wood)', promptKey: 'stoke' };
+      }
+      return {
+        label: this.pSitting ? 'Stand' : 'Warm',
+        key: this.pSitting ? 'stand' : 'warm',
+        prompt: null,
+        promptKey: null,
+      };
+    }
+    const node = this.nodes.find((n) => n.amount > 0 && dist2(this.px, this.pz, n.x, n.z) < 2.9);
+    if (node) {
+      const name = node.type === 'snow' ? 'Snow' : node.type === 'ice' ? 'Ice' : 'Wood';
+      return {
+        label: 'Gather',
+        key: 'gather',
+        prompt: `Gather ${name}`,
+        promptKey: 'gather',
+        promptResource: node.type,
+      };
+    }
+    return {
+      label: this.pSitting ? 'Stand' : 'Sit',
+      key: this.pSitting ? 'stand' : 'sit',
+      prompt: null,
+      promptKey: null,
+    };
+  }
+
+  private computeSnowmanPointers(): Array<{ x: number; y: number; angleDeg: number }> {
+    if (this.mode !== 'PLAYING' || this.currentLevel.id > 2 || this.getPhase() !== 'NIGHT') {
+      return [];
+    }
+    const living = this.snowmen
+      .filter((s) => s.melting <= 0)
+      .map((s) => ({ s, d: dist2(this.px, this.pz, s.x, s.z) }))
+      .filter(({ d }) => d > 6.5)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 3);
+
+    const pointers: Array<{ x: number; y: number; angleDeg: number }> = [];
+    for (const { s } of living) {
+      _v1.set(s.x, 1.35, s.z).project(this.camera);
+      let nx = _v1.x;
+      let ny = _v1.y;
+      if (_v1.z > 1) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const len = Math.hypot(nx, ny);
+      if (len < 0.001) continue;
+
+      // Clamp to screen perimeter ellipse when far or off-screen; gently place near snowman edge when visible
+      const offScreen = Math.abs(nx) > 0.86 || Math.abs(ny) > 0.78 || _v1.z > 1;
+      const clampedX = offScreen ? (nx / Math.max(Math.abs(nx) / 0.82, Math.abs(ny) / 0.68)) : nx;
+      const clampedY = offScreen ? (ny / Math.max(Math.abs(nx) / 0.82, Math.abs(ny) / 0.68)) : ny;
+
+      const xPct = clamp((clampedX * 0.5 + 0.5) * 100, 9, 91);
+      const yPct = clamp((-clampedY * 0.5 + 0.5) * 100, 15, 76);
+      const angleDeg = (Math.atan2(-ny, nx) * 180) / Math.PI;
+      pointers.push({ x: Number(xPct.toFixed(1)), y: Number(yPct.toFixed(1)), angleDeg: Math.round(angleDeg) });
+    }
+    return pointers;
+  }
+
+  private emitHud(force: boolean): void {
+    if (!force && this.mode === 'TITLE_MENU') return;
+    const act = this.computeActionState();
+    const zoomDist = this.camera.position.distanceTo(this.controls.target);
+    const zoomRatio = clamp(24 / Math.max(6.5, zoomDist), 0.9, 3.6);
+    this.onHudUpdate({
+      mode: this.mode,
+      day: this.day,
+      phase: this.getPhase(),
+      phaseProgress: this.cycleTime / CYCLE_DURATION,
+      hp: Math.round(this.pHp),
+      maxHp: this.pMaxHp,
+      warmth: Math.round(this.pWarmth),
+      maxWarmth: this.pMaxWarmth,
+      inventory: { ...this.inventory },
+      selectedTool: this.selectedTool,
+      sitting: this.pSitting,
+      fishingActive: this.fishingActive,
+      fishingBite: this.fishingActive && this.fishingPhase === 'bite',
+      nearFire: this.pNearFire,
+      sheltered: this.pSheltered,
+      activeSnowmen: this.snowmen.filter((s) => s.melting <= 0).length,
+      promptText: act.prompt,
+      promptKey: act.promptKey,
+      promptBuildId: act.promptBuildId,
+      promptResource: act.promptResource,
+      actionLabel: act.label,
+      actionKey: act.key,
+      attackCooldown: clamp(this.attackCooldownTimer / this.attackCooldownDuration, 0, 1),
+      muted: sound.isMuted(),
+      zoom: Number(zoomRatio.toFixed(1)),
+      stats: { ...this.stats },
+      bannerText: this.bannerText,
+      bannerKey: this.bannerKey,
+      bannerDay: this.bannerDay,
+      gameOverReason: this.gameOverReason,
+      gameOverReasonKey: this.gameOverReasonKey,
+      levelId: this.currentLevel.id,
+      targetNights: this.currentLevel.targetNights,
+      levelStarsEarned: this.levelStarsEarned,
+      levelHasNext: this.currentLevel.id < LEVELS.length,
+      character: this.character,
+      buildRotationDeg: this.buildRotationStep * 45,
+      torchLit: this.torchLit,
+      torchFuel: Math.round(this.torchFuel),
+      phaseTimeLeft: this.getPhaseTimeLeft(),
+      snowmanPointers: this.computeSnowmanPointers(),
+    });
+  }
+
+  // ==================== LOOP ====================
+
+  private startLoop(): void {
+    this.lastTime = performance.now();
+    const afterDraw = (cb: () => void) => {
+      const gl = this.renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
+      gl.flush();
+      const poll = () => {
+        if (this.destroyed) {
+          if (sync && gl.deleteSync) gl.deleteSync(sync);
+          return;
+        }
+        const st = sync && gl.getSyncParameter ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+        if (st === gl.UNSIGNALED) {
+          this.frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync && gl.deleteSync) gl.deleteSync(sync);
+          this.frameId = window.setTimeout(cb, 80);
+        }
+      };
+      this.frameId = window.setTimeout(poll, 5);
+    };
+
+    const tick = () => {
+      if (this.destroyed) return;
+      const now = performance.now();
+      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+      this.lastTime = now;
+
+      this.update(dt);
+      this.renderer.render(this.scene, this.camera);
+
+      if (this.isSoftwareGl) afterDraw(tick);
+      else this.frameId = requestAnimationFrame(tick);
+    };
+    this.frameId = requestAnimationFrame(tick);
+  }
+
+  private update(dt: number): void {
+    this.elapsed += dt;
+
+    // Gentle camera orbit buttons rotation
+    if (Math.abs(this.orbitTargetVel) > 0.002) {
+      const step = this.orbitTargetVel * Math.min(1, dt * 8);
+      this.orbitTargetVel -= step;
+      const offset = _v1.subVectors(this.camera.position, this.controls.target);
+      offset.applyAxisAngle(_v2.set(0, 1, 0), step);
+      this.camera.position.copy(this.controls.target).add(offset);
+    }
+
+    // Subtle slow cinematic orbit on title screen
+    if (this.mode === 'TITLE_MENU') {
+      const offset = _v1.subVectors(this.camera.position, this.controls.target);
+      offset.applyAxisAngle(_v2.set(0, 1, 0), dt * 0.14);
+      this.camera.position.copy(this.controls.target).add(offset);
+      this.titleFishTimer -= dt;
+      if (this.titleFishTimer <= 0) {
+        this.titleFishTimer = 4.5;
+        const hole = this.structures.find((s) => s.type === 'ice_hole');
+        if (hole) {
+          const fish = createFishModel();
+          fish.position.set(hole.x, 0.2, hole.z);
+          this.scene.add(fish);
+          this.fishDrops.push({ mesh: fish, x: hole.x, y: 0.25, z: hole.z, vx: -0.9, vy: 5.0, vz: -0.4, life: 0, maxLife: 2.2 });
+        }
+      }
+    }
+
+    // Update sky/aurora/lighting mood
+    this.updateAtmosphere(dt);
+    this.updateStructures(dt);
+    this.updateParticles(dt);
+    this.updateDebris(dt);
+    this.updateFishDrops(dt);
+    this.updateSnow(dt);
+
+    if (this.bannerTimer > 0) {
+      this.bannerTimer -= dt;
+      if (this.bannerTimer <= 0) {
+        this.bannerText = null;
+        this.bannerKey = null;
+      }
+    }
+
+    if (this.mode === 'PLAYING' && !this.tourPaused) {
+      this.cycleTime += dt;
+      if (this.cycleTime >= CYCLE_DURATION) {
+        this.cycleTime -= CYCLE_DURATION;
+        this.stats.nightsSurvived += 1;
+        this.saveBest();
+        if (this.stats.nightsSurvived >= this.currentLevel.targetNights) {
+          this.triggerLevelComplete();
+          return;
+        }
+        this.day += 1;
+        this.inventory.wood += 2;
+        this.inventory.snow += 3;
+        this.bannerText = `Day ${this.day} — Night survived (+2 Wood, +3 Snow)`;
+        this.bannerKey = 'nightSurvived';
+        this.bannerDay = this.day;
+        this.bannerTimer = 3.8;
+        sound.playDawn();
+        for (const n of this.nodes) {
+          if (n.amount <= 0) {
+            n.amount = n.maxAmount;
+            n.group.visible = true;
+          }
+        }
+      }
+
+      const phase = this.getPhase();
+      if (phase !== this.prevPhase) {
+        if (phase === 'NIGHT') {
+          const isFinalBossNight =
+            this.currentLevel.enemies.hasBossOnFinalNight &&
+            this.day >= this.currentLevel.targetNights &&
+            !this.bossSpawnedThisLevel;
+          if (isFinalBossNight) {
+            this.bossSpawnedThisLevel = true;
+            this.spawnSnowman(true, 'boss');
+            this.bannerText = `Frost King has arrived!`;
+            this.bannerKey = 'bossIncoming';
+            this.bannerDay = this.day;
+            this.bannerTimer = 4.2;
+          } else {
+            this.bannerText = `Winter Night ${this.day} — Snowmen approach`;
+            this.bannerKey = 'nightFall';
+            this.bannerDay = this.day;
+            this.bannerTimer = 3.5;
+          }
+          sound.playNightFall();
+        } else if (phase === 'DAWN') {
+          this.bannerText = 'Dawn — Snowmen are melting';
+          this.bannerKey = 'dawnMelt';
+          this.bannerDay = this.day;
+          this.bannerTimer = 3.0;
+          for (const sm of this.snowmen) {
+            if (sm.melting <= 0) {
+              sm.melting = 0.02;
+              this.stats.snowmenMelted += 1;
+            }
+          }
+        }
+        this.prevPhase = phase;
+      }
+
+      this.updatePlayer(dt, phase);
+      this.updateFishing(dt);
+      this.updateSnowmen(dt, phase);
+      this.updateNodes(dt);
+
+      // Periodic eerie wolf howl during winter night when snowmen prowl
+      if (phase === 'NIGHT' && this.snowmen.some((s) => s.melting <= 0)) {
+        this.wolfHowlTimer -= dt;
+        if (this.wolfHowlTimer <= 0) {
+          this.wolfHowlTimer = 14 + Math.random() * 9;
+          sound.playWolfHowl(0.75 + Math.random() * 0.25);
+        }
+      }
+
+      const fireRatio = Math.max(this.getFireRatio(), this.torchLit ? 0.55 : 0);
+      const windLevel = phase === 'NIGHT' ? 0.96 : phase === 'DUSK' ? 0.5 : 0.2;
+      sound.updateAmbience(dt, windLevel, fireRatio, true);
+    } else {
+      sound.updateAmbience(dt, 0.2, 0.35, false);
+    }
+
+    // Update camper visual pose, family characters, & fishing rod line
+    this.updateCamperRig(dt);
+    this.updateFamily(dt, this.mode === 'TITLE_MENU' ? 'DAY' : this.getPhase());
+    this.updateBuildGhost();
+
+    // Smooth camera target follows player so orbiting always rotates cleanly around your character!
+    const desiredTarget = this.mode === 'TITLE_MENU' ? _v3.set(0.2, 0.9, 0.6) : _v3.set(this.px, 0.95, this.pz);
+    const delta = _v1.subVectors(desiredTarget, this.lastCamTarget).multiplyScalar(1 - Math.exp(-6.5 * dt));
+    this.lastCamTarget.add(delta);
+    this.controls.target.add(delta);
+    this.camera.position.add(delta);
+
+    if (this.shakeTimer > 0) {
+      this.shakeTimer = Math.max(0, this.shakeTimer - dt);
+      this.camera.position.x += (Math.random() - 0.5) * 0.14;
+      this.camera.position.y += (Math.random() - 0.5) * 0.14;
+    }
+
+    this.controls.update();
+
+    this.hudEmitTimer += dt;
+    if (this.hudEmitTimer >= 0.1) {
+      this.hudEmitTimer = 0;
+      this.emitHud(false);
+    }
+  }
+
+  private updateAtmosphere(dt: number): void {
+    const d = this.getDarknessFactor();
+    // Blend sky/fog color between level day sky and deep spooky midnight
+    const nightCol = new THREE.Color(this.currentLevel.theme.nightSkyHex).multiplyScalar(0.32);
+    _color.setHex(this.currentLevel.theme.daySkyHex).lerp(nightCol, d);
+    this.scene.background = _color;
+    this.fog.color.copy(_color);
+
+    // Tighten fog dramatically at night so only near fires & torches remain clearly lit
+    const nightFogTarget = this.mode === 'TITLE_MENU' ? this.currentLevel.theme.fogDensity : 0.052;
+    this.fog.density = THREE.MathUtils.lerp(this.currentLevel.theme.fogDensity, nightFogTarget, Math.pow(d, 1.35));
+
+    // Drop ambient/directional light deeply at night so campfires & torches carve bright pools of safety
+    this.hemiLight.intensity = THREE.MathUtils.lerp(1.15, 0.12, d);
+    this.keyLight.intensity = THREE.MathUtils.lerp(1.9, 0.16, d);
+    this.rimLight.intensity = THREE.MathUtils.lerp(0.62, 0.24, d);
+
+    const auroraStrength = clamp((d - 0.25) / 0.55, 0, 1);
+    for (let i = 0; i < this.auroraMeshes.length; i++) {
+      const m = this.auroraMeshes[i];
+      const mat = m.material as THREE.MeshBasicMaterial;
+      mat.opacity = auroraStrength * (0.28 - i * 0.08) * (0.88 + Math.sin(this.elapsed * 0.7 + i) * 0.12);
+      m.rotation.y += dt * (0.04 + i * 0.02);
+    }
+  }
+
+  private updateStructures(dt: number): void {
+    for (const s of this.structures) {
+      if (s.placePop > 0) {
+        s.placePop = Math.max(0, s.placePop - dt * 3.5);
+        const pop = 1 + Math.sin(s.placePop * Math.PI) * 0.16;
+        s.group.scale.set(pop, 1 / pop, pop);
+      } else {
+        s.group.scale.set(1, 1, 1);
+      }
+
+      if (s.campfire) {
+        const fuel = s.fuel ?? 0;
+        if (this.mode === 'PLAYING' && fuel > 0) {
+          s.fuel = Math.max(0, fuel - dt * 1.1);
+        }
+        const fRatio = clamp((s.fuel ?? 0) / 100, 0, 1);
+        const flick = 0.88 + Math.sin(this.elapsed * 13 + s.id) * 0.16;
+        s.campfire.light.distance = 16.5;
+        s.campfire.light.intensity = fRatio * 30 * flick;
+        s.campfire.emberMat.emissiveIntensity = 0.25 + fRatio * 1.9;
+        s.campfire.flames.forEach((cone, idx) => {
+          cone.visible = fRatio > 0.02;
+          const sc = (0.4 + fRatio * 0.75) * (0.88 + Math.sin(this.elapsed * (11 + idx * 3) + s.id) * 0.16);
+          cone.scale.set(0.9 + fRatio * 0.25, sc, 0.9 + fRatio * 0.25);
+        });
+        // Subtle fuel bar when fuel drops below 92%
+        const showFuel = this.mode === 'PLAYING' && fRatio < 0.92;
+        s.campfire.fuelBarBg.visible = showFuel;
+        s.campfire.fuelBarFill.visible = showFuel;
+        if (showFuel) {
+          s.campfire.fuelBarFill.scale.x = Math.max(0.02, fRatio);
+          s.campfire.fuelBarBg.quaternion.copy(this.camera.quaternion);
+          s.campfire.fuelBarFill.quaternion.copy(this.camera.quaternion);
+        }
+
+        if (fRatio > 0.05 && Math.random() < dt * 6.5) {
+          this.spawnBurst(s.x, 0.65, s.z, 0xffaa42, 1, 0.65);
+        }
+      }
+
+      if (s.tent) {
+        const flick = 0.92 + Math.sin(this.elapsed * 4.8) * 0.08;
+        s.tent.hearthLight.distance = 13.5;
+        s.tent.hearthLight.intensity = 19 * flick;
+        s.tent.doorGlowMat.emissiveIntensity = 2.1 * flick;
+        s.tent.winGlowMat.emissiveIntensity = 1.65 * flick;
+      }
+    }
+  }
+
+  private getFireRatio(): number {
+    let best = 0;
+    for (const s of this.structures) {
+      if (s.type === 'campfire' && (s.fuel ?? 0) > 0) {
+        const d = dist2(this.px, this.pz, s.x, s.z);
+        if (d < 6.4) best = Math.max(best, (1 - d / 6.4) * (0.5 + 0.5 * ((s.fuel ?? 0) / 100)));
+      } else if (s.type === 'tent') {
+        const d = dist2(this.px, this.pz, s.x, s.z);
+        if (d < 5.0) best = Math.max(best, (1 - d / 5.0) * 0.72);
+      }
+    }
+    return best;
+  }
+
+  private collidesSolid(x: number, z: number, radius: number): boolean {
+    for (const s of this.structures) {
+      if (s.type === 'ice_hole' || s.type === 'campfire') continue;
+      const r = s.type === 'tent' ? 1.85 : 1.05;
+      if (dist2(x, z, s.x, s.z) < r + radius) return true;
+    }
+    for (const lm of this.landmarkColliders) {
+      if (dist2(x, z, lm.x, lm.z) < lm.r + radius) return true;
+    }
+    return false;
+  }
+
+  private updatePlayer(dt: number, phase: DayPhase): void {
+    // Combine keyboard & mobile virtual joystick
+    let inputX = this.joyX;
+    let inputY = this.joyY;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) inputX -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) inputX += 1;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) inputY -= 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) inputY += 1;
+
+    const mag = Math.hypot(inputX, inputY);
+    if (mag > 0.08) {
+      if (this.pSitting) this.pSitting = false;
+      const nx = inputX / Math.max(1, mag);
+      const ny = inputY / Math.max(1, mag);
+
+      // Camera-relative movement: pushing UP on joystick ALWAYS moves away from current camera angle!
+      this.camera.getWorldDirection(_fwd);
+      _fwd.y = 0;
+      _fwd.normalize();
+      _right.crossVectors(_fwd, _v2.set(0, 1, 0)).normalize();
+
+      const moveX = _right.x * nx + _fwd.x * (-ny);
+      const moveZ = _right.z * nx + _fwd.z * (-ny);
+      const speed = 5.6 * Math.min(1, mag);
+
+      const candX = this.px + moveX * speed * dt;
+      const candZ = this.pz + moveZ * speed * dt;
+      if (Math.hypot(candX, this.pz) < this.lakeRadius - 0.8 && !this.collidesSolid(candX, this.pz, 0.48)) {
+        this.px = candX;
+      }
+      if (Math.hypot(this.px, candZ) < this.lakeRadius - 0.8 && !this.collidesSolid(this.px, candZ, 0.48)) {
+        this.pz = candZ;
+      }
+
+      const targetFacing = Math.atan2(moveX, moveZ);
+      let diff = targetFacing - this.pFacing;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.pFacing += diff * Math.min(1, dt * 12);
+      this.pWalkPhase += dt * 10;
+
+      // Subtle snow puffs kicked up behind running boots
+      this.stepDustTimer -= dt;
+      if (this.stepDustTimer <= 0) {
+        this.stepDustTimer = 0.16;
+        this.spawnBurst(this.px - moveX * 0.25, 0.08, this.pz - moveZ * 0.25, 0xe8f5fc, 1, 0.9);
+      }
+    } else {
+      this.pWalkPhase = 0;
+    }
+
+    if (this.attackCooldownTimer > 0) {
+      this.attackCooldownTimer = Math.max(0, this.attackCooldownTimer - dt);
+    }
+
+    // Cancel fishing line if wandering far
+    if (this.fishingActive && this.fishingHoleId !== null) {
+      const hole = this.structures.find((s) => s.id === this.fishingHoleId);
+      if (!hole || dist2(this.px, this.pz, hole.x, hole.z) > 5.0) {
+        this.fishingActive = false;
+        this.fishingHoleId = null;
+        this.fishingPhase = 'idle';
+      }
+    }
+
+    // Warmth & shelter
+    const fireRatio = this.getFireRatio();
+    this.pNearFire = fireRatio > 0.16;
+    const nearbyWalls = this.structures.filter(
+      (s) => (s.type === 'snow_wall' || s.type === 'ice_block' || s.type === 'tent') && dist2(this.px, this.pz, s.x, s.z) < 5.5
+    ).length;
+    this.pSheltered = nearbyWalls >= 2;
+
+    const baseCold =
+      (phase === 'NIGHT' ? 4.8 : phase === 'DUSK' ? 2.5 : phase === 'DAWN' ? 1.8 : 1.15) *
+      this.currentLevel.coldMultiplier;
+    if (this.torchLit) {
+      this.torchFuel = Math.max(0, this.torchFuel - dt * 2.1);
+      if (this.torchFuel <= 0) {
+        this.torchLit = false;
+        sound.playTorchToggle(false);
+      } else if (Math.random() < dt * 5) {
+        this.spawnBurst(this.px, 1.45, this.pz, 0xff9b38, 1, 0.7);
+      }
+    }
+
+    if (this.pNearFire) {
+      const sitBonus = this.pSitting ? 1.45 : 1.0;
+      this.pWarmth = Math.min(this.pMaxWarmth, this.pWarmth + (7 + fireRatio * 14) * sitBonus * dt);
+      if (this.pSitting && this.pWarmth > 55 && this.pHp < this.pMaxHp) {
+        this.pHp = Math.min(this.pMaxHp, this.pHp + 2.2 * dt);
+      }
+    } else {
+      const shelterMult = this.pSheltered ? 0.55 : 1.0;
+      const torchMult = this.torchLit ? 0.45 : 1.0;
+      this.pWarmth = Math.max(0, this.pWarmth - baseCold * shelterMult * torchMult * dt);
+    }
+
+    if (this.pWarmth <= 0.1) {
+      this.pHp = Math.max(0, this.pHp - 6.2 * dt);
+      if (this.pHp <= 0) {
+        this.triggerGameOver('The winter night froze your camp.', 'froze');
+      }
+    }
+  }
+
+  private updateCamperRig(dt: number): void {
+    const r = this.camper;
+    r.root.position.set(this.px, 0, this.pz);
+    r.root.rotation.y = this.pFacing;
+    r.stool.visible = this.pSitting;
+    r.lantern.visible = this.pSitting;
+    const showPickaxe = !this.fishingActive || this.swingTimer > 0;
+    r.rodGroup.visible = this.fishingActive && this.swingTimer <= 0;
+    r.pickaxeGroup.visible = showPickaxe && !this.pSitting;
+
+    // Ground directional movement ring subtly pulses while moving
+    const isMoving = this.pWalkPhase > 0;
+    r.moveRing.visible = this.mode === 'PLAYING';
+    const ringScale = isMoving ? 1.08 + Math.sin(this.elapsed * 9) * 0.04 : 0.98;
+    r.moveRing.scale.set(ringScale, 1, ringScale);
+
+    // Handheld torch glow & flicker
+    r.torchGroup.visible = this.torchLit;
+    if (this.torchLit) {
+      const fRatio = clamp(this.torchFuel / 100, 0.25, 1);
+      const flick = 0.88 + Math.sin(this.elapsed * 18) * 0.14;
+      r.torchFlame.scale.set(0.85 + fRatio * 0.3, (0.7 + fRatio * 0.5) * flick, 0.85 + fRatio * 0.3);
+      r.torchLight.intensity = 25 * fRatio * flick;
+      r.torchLight.distance = 14.5;
+    }
+
+    // 3D crescent slash arc sweeping forward on attack (fiery orange-gold with torch!)
+    if (this.swingTimer > 0) {
+      this.swingTimer = Math.max(0, this.swingTimer - dt);
+      const t = 1 - this.swingTimer / 0.28;
+      r.slashArc.visible = true;
+      r.slashArc.rotation.z = -Math.PI * 0.85 + t * Math.PI * 0.9;
+      const smat = r.slashArc.material as THREE.MeshBasicMaterial;
+      smat.color.setHex(this.torchLit ? 0xff9b38 : 0xc2f2ff);
+      smat.opacity = Math.sin(t * Math.PI) * 0.92;
+      r.slashArc.scale.setScalar((this.torchLit ? 1.04 : 0.88) + t * 0.26);
+    } else {
+      r.slashArc.visible = false;
+    }
+
+    if (this.pSitting) {
+      r.body.position.y = -0.22 + Math.sin(this.elapsed * 2.1) * 0.02;
+      r.body.rotation.x = 0;
+      r.leftLeg.rotation.x = -1.1;
+      r.rightLeg.rotation.x = -1.1;
+      r.leftArm.rotation.x = this.torchLit ? -0.95 : -0.35;
+      r.rightArm.rotation.x = this.fishingActive ? -0.45 : -0.3;
+    } else {
+      const stride = Math.sin(this.pWalkPhase) * 0.65;
+      r.body.position.y = Math.abs(Math.sin(this.pWalkPhase)) * 0.05;
+      r.body.rotation.x = this.swingTimer > 0 ? 0.16 : isMoving ? 0.07 : 0;
+      r.leftLeg.rotation.x = stride;
+      r.rightLeg.rotation.x = -stride;
+      r.leftArm.rotation.x = this.torchLit ? -1.05 + Math.sin(this.elapsed * 4) * 0.05 : -stride * 0.7;
+      if (this.swingTimer > 0) {
+        r.rightArm.rotation.x = -1.85 + (1 - this.swingTimer / 0.28) * 2.4;
+      } else {
+        r.rightArm.rotation.x = this.fishingActive ? -0.5 : stride * 0.7;
+      }
+    }
+    r.scarfTail.rotation.z = Math.sin(this.elapsed * 4.5) * 0.16;
+
+    // Fishing line & bobber
+    const hole = this.fishingActive && this.fishingHoleId !== null ? this.structures.find((s) => s.id === this.fishingHoleId) : null;
+    if (hole) {
+      const bobDip = this.fishingPhase === 'bite' ? Math.sin(this.elapsed * 26) * 0.08 - 0.04 : Math.sin(this.elapsed * 2.6) * 0.03;
+      this.bobberGroup.visible = true;
+      this.bobberGroup.position.set(hole.x, 0.08 + bobDip, hole.z);
+
+      this.fishingLine.visible = true;
+      _v1.copy(r.rodTipLocal);
+      r.rightArm.localToWorld(_v1);
+      for (let i = 0; i < 12; i++) {
+        const t = i / 11;
+        const x = THREE.MathUtils.lerp(_v1.x, hole.x, t);
+        const z = THREE.MathUtils.lerp(_v1.z, hole.z, t);
+        const sag = Math.sin(t * Math.PI) * -0.22;
+        const y = THREE.MathUtils.lerp(_v1.y, 0.08 + bobDip, t) + sag;
+        this.linePositions[i * 3] = x;
+        this.linePositions[i * 3 + 1] = y;
+        this.linePositions[i * 3 + 2] = z;
+      }
+      this.fishingLine.geometry.attributes.position.needsUpdate = true;
+
+      const showRipple = this.fishingPhase === 'bite';
+      this.rippleMesh.visible = showRipple;
+      this.biteMarker.visible = showRipple && this.mode === 'PLAYING';
+      if (showRipple) {
+        const rp = (this.elapsed * 2.4) % 1;
+        this.rippleMesh.position.set(hole.x, 0.05, hole.z);
+        this.rippleMesh.scale.setScalar(1 + rp * 2.2);
+        (this.rippleMesh.material as THREE.MeshBasicMaterial).opacity = (1 - rp) * 0.8;
+        this.biteMarker.position.set(hole.x, 1.35 + Math.sin(this.elapsed * 12) * 0.14, hole.z);
+        this.biteMarker.rotation.y += dt * 4;
+      }
+    } else {
+      this.bobberGroup.visible = false;
+      this.fishingLine.visible = false;
+      this.rippleMesh.visible = false;
+      this.biteMarker.visible = false;
+    }
+  }
+
+  private updateBuildGhost(): void {
+    if (this.mode !== 'PLAYING' || this.selectedTool === 'act' || this.selectedTool === 'eat') {
+      this.ghostGroup.visible = false;
+      return;
+    }
+    const spot = this.getBuildSpotInFront();
+    const ok = this.canPlace(this.selectedTool, spot.x, spot.z);
+    const isWall = this.selectedTool === 'snow_wall' || this.selectedTool === 'ice_block';
+    this.ghostGroup.visible = true;
+    this.ghostGroup.position.set(spot.x, 0, spot.z);
+    this.ghostGroup.scale.set(isWall ? 1 : 0.72, this.selectedTool === 'ice_hole' ? 0.14 : isWall ? 1 : 0.68, isWall ? 1 : 1.55);
+    this.ghostGroup.rotation.y = isWall ? this.buildRotationStep * (Math.PI / 4) : 0;
+    this.ghostMat.color.setHex(ok ? 0x62f0c2 : 0xf27979);
+  }
+
+  private updateFamily(dt: number, phase: DayPhase): void {
+    const tent = this.structures.find((s) => s.type === 'tent');
+    const fire = this.structures.find((s) => s.type === 'campfire');
+    const doorX = tent ? tent.x + 1.9 : 0;
+    const doorZ = tent ? tent.z : 0;
+    const insideX = tent ? tent.x + 1.25 : 0;
+    const insideZ = tent ? tent.z : 0;
+    const shouldShelter = (phase === 'DUSK' || phase === 'NIGHT') && this.mode === 'PLAYING' && !!tent;
+
+    for (const fm of this.family) {
+      const isGirl = fm.role === 'girl';
+      let moving = false;
+
+      if (shouldShelter) {
+        const dDoor = dist2(fm.x, fm.z, doorX, doorZ);
+        if (dDoor > 0.55 && fm.enterProgress < 0.05) {
+          const speed = isGirl ? 3.9 : 3.2;
+          const dx = doorX - fm.x;
+          const dz = doorZ - fm.z;
+          const d = Math.hypot(dx, dz) || 1;
+          fm.x += (dx / d) * Math.min(d, speed * dt);
+          fm.z += (dz / d) * Math.min(d, speed * dt);
+          fm.facing = Math.atan2(dx, dz);
+          fm.walkPhase += dt * (isGirl ? 13 : 10);
+          moving = true;
+        } else {
+          // Smoothly slip inside the warm glowing tent doorway
+          fm.enterProgress = Math.min(1, fm.enterProgress + dt * 2.2);
+          fm.x = THREE.MathUtils.lerp(doorX, insideX, fm.enterProgress);
+          fm.z = THREE.MathUtils.lerp(doorZ, insideZ, fm.enterProgress);
+          fm.facing = Math.atan2(insideX - doorX, insideZ - doorZ);
+          moving = fm.enterProgress < 0.95;
+          fm.walkPhase += dt * 9;
+        }
+      } else {
+        // Step back outside when day/dawn arrives
+        if (fm.enterProgress > 0) {
+          fm.enterProgress = Math.max(0, fm.enterProgress - dt * 1.8);
+          fm.x = THREE.MathUtils.lerp(doorX, insideX, fm.enterProgress);
+          fm.z = THREE.MathUtils.lerp(doorZ, insideZ, fm.enterProgress);
+          fm.facing = Math.atan2(doorX - insideX, doorZ - insideZ);
+          moving = true;
+          fm.walkPhase += dt * 9;
+        } else {
+          const dTarget = dist2(fm.x, fm.z, fm.targetX, fm.targetZ);
+          if (dTarget > 0.28) {
+            const speed = isGirl ? 2.8 : 2.1;
+            const dx = fm.targetX - fm.x;
+            const dz = fm.targetZ - fm.z;
+            const d = Math.hypot(dx, dz) || 1;
+            const stepX = (dx / d) * Math.min(d, speed * dt);
+            const stepZ = (dz / d) * Math.min(d, speed * dt);
+            if (!this.collidesSolid(fm.x + stepX, fm.z + stepZ, 0.35)) {
+              fm.x += stepX;
+              fm.z += stepZ;
+              fm.facing = Math.atan2(dx, dz);
+              fm.walkPhase += dt * (isGirl ? 11.5 : 8.5);
+              moving = true;
+            } else {
+              fm.targetX = fm.x;
+              fm.targetZ = fm.z;
+              fm.waitTimer = 1.2 + Math.random() * 1.8;
+            }
+          } else {
+            fm.waitTimer -= dt;
+            if (fm.waitTimer <= 0) {
+              // Pick a cozy stroll spot near the tent or campfire
+              const anchorX = Math.random() < 0.55 && fire ? fire.x : doorX + 0.9;
+              const anchorZ = Math.random() < 0.55 && fire ? fire.z : doorZ;
+              const a = Math.random() * Math.PI * 2;
+              const r = (isGirl ? 1.8 : 1.5) + Math.random() * (isGirl ? 2.4 : 1.7);
+              const cx = anchorX + Math.cos(a) * r;
+              const cz = anchorZ + Math.sin(a) * r;
+              if (Math.hypot(cx, cz) < this.lakeRadius - 2.2 && !this.collidesSolid(cx, cz, 0.55)) {
+                fm.targetX = cx;
+                fm.targetZ = cz;
+              }
+              fm.waitTimer = isGirl ? 1.8 + Math.random() * 2.2 : 3.2 + Math.random() * 3.0;
+            } else {
+              // Turn gently toward the campfire or player while resting
+              const lookX = fire ? fire.x : this.px;
+              const lookZ = fire ? fire.z : this.pz;
+              const desired = Math.atan2(lookX - fm.x, lookZ - fm.z);
+              let diff = desired - fm.facing;
+              while (diff > Math.PI) diff -= Math.PI * 2;
+              while (diff < -Math.PI) diff += Math.PI * 2;
+              fm.facing += diff * Math.min(1, dt * 3.5);
+            }
+          }
+        }
+      }
+
+      const visScale = Math.max(0.01, 1 - fm.enterProgress * 0.92);
+      fm.rig.root.visible = fm.enterProgress < 0.96;
+      fm.rig.root.position.set(fm.x, 0, fm.z);
+      fm.rig.root.rotation.y = fm.facing;
+      fm.rig.root.scale.setScalar(visScale);
+
+      if (moving) {
+        const stride = Math.sin(fm.walkPhase) * (isGirl ? 0.7 : 0.55);
+        fm.rig.body.position.y = Math.abs(Math.sin(fm.walkPhase)) * (isGirl ? 0.06 : 0.04);
+        fm.rig.leftLeg.rotation.x = stride;
+        fm.rig.rightLeg.rotation.x = -stride;
+        fm.rig.leftArm.rotation.x = -stride * 0.7;
+        fm.rig.rightArm.rotation.x = stride * 0.7;
+        fm.rig.rightArm.rotation.z = 0;
+      } else {
+        fm.rig.body.position.y = Math.sin(this.elapsed * 2.4 + (isGirl ? 1.2 : 0)) * 0.018;
+        fm.rig.leftLeg.rotation.x *= 0.85;
+        fm.rig.rightLeg.rotation.x *= 0.85;
+        fm.rig.leftArm.rotation.x *= 0.85;
+        fm.waveTimer -= dt;
+        const waving = fm.waveTimer > 0 && fm.waveTimer < 1.3;
+        if (fm.waveTimer <= -4.5) fm.waveTimer = 2.8 + Math.random() * 3.0;
+        if (waving) {
+          fm.rig.rightArm.rotation.x = -2.3;
+          fm.rig.rightArm.rotation.z = -0.35 + Math.sin(this.elapsed * 12) * 0.25;
+        } else {
+          fm.rig.rightArm.rotation.x *= 0.85;
+          fm.rig.rightArm.rotation.z *= 0.85;
+        }
+      }
+      fm.rig.scarfTail.rotation.z = Math.sin(this.elapsed * 4.2 + (isGirl ? 1.8 : 0)) * 0.16;
+    }
+  }
+
+  private updateFishing(dt: number): void {
+    if (!this.fishingActive || this.fishingHoleId === null) return;
+    if (this.fishingPhase === 'waiting') {
+      this.fishingTimer -= dt;
+      if (this.fishingTimer <= 0) {
+        this.fishingPhase = 'bite';
+        this.fishingBiteWindow = 2.8;
+        sound.playBite();
+        this.emitHud(true);
+      }
+    } else if (this.fishingPhase === 'bite') {
+      this.fishingBiteWindow -= dt;
+      if (this.fishingBiteWindow <= 0) {
+        this.fishingPhase = 'waiting';
+        this.fishingTimer = 2.8 + Math.random() * 2.8;
+        this.emitHud(true);
+      }
+    }
+  }
+
+  private updateSnowmen(dt: number, phase: DayPhase): void {
+    if (phase === 'NIGHT' || phase === 'DUSK') {
+      this.snowmanSpawnTimer -= dt;
+      const e = this.currentLevel.enemies;
+      const maxCount = Math.min(e.maxConcurrent, Math.max(2, e.maxConcurrent - (phase === 'DUSK' ? 2 : 0)));
+      if (this.snowmanSpawnTimer <= 0 && this.snowmen.length < maxCount) {
+        this.spawnSnowman(phase === 'NIGHT');
+        this.snowmanSpawnTimer = Math.max(3.2, e.spawnBaseInterval - (this.day - 1) * 0.5) * (phase === 'NIGHT' ? 1 : 1.65);
+      }
+    }
+
+    const fire = this.structures.find((s) => s.type === 'campfire' && (s.fuel ?? 0) > 0);
+    const tent = this.structures.find((s) => s.type === 'tent');
+
+    for (let i = this.snowmen.length - 1; i >= 0; i--) {
+      const sm = this.snowmen[i];
+      sm.attackCooldown = Math.max(0, sm.attackCooldown - dt);
+      sm.hitFlash = Math.max(0, sm.hitFlash - dt * 5);
+
+      if (sm.melting > 0) {
+        // Brief crack/tremble before bursting into snow & ice chunks (never deflates like a balloon!)
+        sm.melting += dt * 2.8;
+        const jiggle = Math.sin(this.elapsed * 65) * 0.09;
+        sm.rig.root.position.set(sm.x + jiggle, 0, sm.z);
+        for (const m of sm.rig.snowMats) {
+          m.emissive.setHex(0xb8ecff);
+          m.emissiveIntensity = Math.min(1, sm.melting * 0.9);
+        }
+        if (sm.melting >= 0.45) {
+          this.snowmen.splice(i, 1);
+          this.destroySnowman(sm, 0, 0, false);
+        }
+        continue;
+      }
+
+      if (Math.hypot(sm.knockVx, sm.knockVz) > 0.1) {
+        sm.x += sm.knockVx * dt;
+        sm.z += sm.knockVz * dt;
+        sm.knockVx *= Math.pow(0.04, dt);
+        sm.knockVz *= Math.pow(0.04, dt);
+      }
+
+      let tx = this.px;
+      let tz = this.pz;
+      if (dist2(sm.x, sm.z, this.px, this.pz) > 6.5) {
+        if (fire) {
+          tx = fire.x;
+          tz = fire.z;
+        } else if (tent) {
+          tx = tent.x;
+          tz = tent.z;
+        }
+      }
+
+      const dx = tx - sm.x;
+      const dz = tz - sm.z;
+      const d = Math.hypot(dx, dz) || 1;
+      const nextX = sm.x + (dx / d) * sm.speed * dt;
+      const nextZ = sm.z + (dz / d) * sm.speed * dt;
+
+      const blocker = this.structures.find(
+        (s) => (s.type === 'snow_wall' || s.type === 'ice_block' || s.type === 'tent') && dist2(nextX, nextZ, s.x, s.z) < (s.type === 'tent' ? 2.15 : 1.38)
+      );
+      if (blocker) {
+        if (sm.attackCooldown <= 0) {
+          sm.attackCooldown = 1.2;
+          blocker.hp -= sm.damage + 2;
+          blocker.placePop = 0.25;
+          sound.playWallHit();
+          this.spawnBurst(blocker.x, 0.9, blocker.z, blocker.type === 'ice_block' ? 0x9ce3ff : 0xeef7fc, 6, 2.2);
+          if (blocker.hp <= 0) {
+            if (blocker.type === 'tent') {
+              this.triggerGameOver('The snowmen collapsed your camp tent.', 'tent');
+              return;
+            }
+            this.scene.remove(blocker.group);
+            this.structures = this.structures.filter((s) => s.id !== blocker.id);
+            this.shakeTimer = 0.16;
+          }
+        }
+      } else {
+        sm.x = nextX;
+        sm.z = nextZ;
+        sm.walkPhase += dt * 7;
+      }
+
+      // Hit player if adjacent
+      if (dist2(sm.x, sm.z, this.px, this.pz) < 1.38 && sm.attackCooldown <= 0) {
+        sm.attackCooldown = 1.1;
+        this.pHp = Math.max(0, this.pHp - sm.damage);
+        this.pWarmth = Math.max(0, this.pWarmth - Math.round(sm.damage * 0.8));
+        this.pSitting = false;
+        this.shakeTimer = 0.2;
+        sound.playPlayerHurt();
+        if (this.pHp <= 0) {
+          this.triggerGameOver('Overwhelmed by frost snowmen.', 'snowmen');
+          return;
+        }
+      }
+
+      // Update 3D snowman pose & hit flash reaction
+      sm.rig.root.position.set(sm.x, 0, sm.z);
+      sm.rig.root.rotation.y = Math.atan2(dx, dz);
+      sm.rig.body.rotation.z = Math.sin(sm.walkPhase) * 0.095;
+      sm.rig.body.rotation.x = sm.hitFlash > 0 ? -0.18 * sm.hitFlash : 0.04;
+      sm.rig.leftArm.rotation.x = Math.sin(sm.walkPhase) * 0.34;
+      sm.rig.rightArm.rotation.x = -Math.sin(sm.walkPhase) * 0.34;
+      sm.rig.scarfTail.rotation.z = -0.24 + Math.sin(this.elapsed * 5 + sm.id) * 0.22;
+      for (const m of sm.rig.snowMats) {
+        if (sm.hitFlash > 0) {
+          m.emissive.setHex(this.torchLit ? 0xff932e : 0xff9c9c);
+          m.emissiveIntensity = sm.hitFlash * 0.85;
+        } else {
+          m.emissiveIntensity = 0;
+        }
+      }
+      // Make snowman eyes pierce the dark scary night so threats are fair and readable!
+      const nightGlow = this.getDarknessFactor();
+      for (const em of sm.rig.eyeMats) {
+        em.emissiveIntensity =
+          (sm.variant === 'boss' ? 2.6 : 1.75) + nightGlow * (sm.variant === 'boss' ? 1.8 : 1.45);
+      }
+      const wounded = sm.hp < sm.maxHp;
+      sm.rig.hpBarBg.visible = wounded || sm.variant === 'boss';
+      sm.rig.hpBarFill.visible = wounded || sm.variant === 'boss';
+      if (wounded || sm.variant === 'boss') {
+        sm.rig.hpBarFill.scale.x = Math.max(0.05, sm.hp / sm.maxHp);
+        sm.rig.hpBarBg.quaternion.copy(this.camera.quaternion);
+        sm.rig.hpBarFill.quaternion.copy(this.camera.quaternion);
+      }
+    }
+  }
+
+  private updateNodes(dt: number): void {
+    for (const n of this.nodes) {
+      if (n.shake > 0) {
+        n.shake = Math.max(0, n.shake - dt * 5);
+        n.group.position.x = n.x + Math.sin(this.elapsed * 55) * n.shake * 0.1;
+      } else {
+        n.group.position.x = n.x;
+      }
+      if (n.amount <= 0) {
+        n.respawnTimer += dt;
+        if (n.respawnTimer >= 26) {
+          n.amount = n.maxAmount;
+          n.respawnTimer = 0;
+          n.group.visible = true;
+        }
+      }
+    }
+  }
+
+  private updateFishDrops(dt: number): void {
+    for (let i = this.fishDrops.length - 1; i >= 0; i--) {
+      const f = this.fishDrops[i];
+      f.life += dt;
+      if (f.life >= f.maxLife) {
+        this.scene.remove(f.mesh);
+        this.fishDrops.splice(i, 1);
+        continue;
+      }
+      f.x += f.vx * dt;
+      f.z += f.vz * dt;
+      f.vy -= 14 * dt;
+      f.y += f.vy * dt;
+      if (f.y < 0.18) {
+        f.y = 0.18;
+        f.vy = Math.abs(f.vy) > 1.2 ? -f.vy * 0.42 : 0;
+        f.vx *= 0.55;
+        f.vz *= 0.55;
+      }
+      f.mesh.position.set(f.x, f.y, f.z);
+      f.mesh.rotation.y = Math.atan2(f.vx, f.vz);
+      f.mesh.rotation.z = f.y > 0.25 ? Math.sin(f.life * 14) * 0.35 : 0;
+    }
+  }
+
+  private updateParticles(dt: number): void {
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        this.scene.remove(p.mesh);
+        (p.mesh.material as THREE.Material).dispose();
+        this.particles.splice(i, 1);
+        continue;
+      }
+      p.vy -= p.gravity * dt;
+      p.mesh.position.x += p.vx * dt;
+      p.mesh.position.y += p.vy * dt;
+      p.mesh.position.z += p.vz * dt;
+      if (p.mesh.position.y < 0.08) {
+        p.mesh.position.y = 0.08;
+        p.vy *= -0.35;
+      }
+      const t = 1 - p.life / p.maxLife;
+      p.mesh.scale.setScalar(p.startScale * t);
+      (p.mesh.material as THREE.MeshBasicMaterial).opacity = t * 0.9;
+    }
+  }
+
+  private updateDebris(dt: number): void {
+    for (let i = this.debris.length - 1; i >= 0; i--) {
+      const db = this.debris[i];
+      db.life += dt;
+      if (db.life >= db.maxLife) {
+        this.scene.remove(db.mesh);
+        db.mesh.geometry.dispose();
+        (db.mesh.material as THREE.Material).dispose();
+        this.debris.splice(i, 1);
+        continue;
+      }
+      db.vy -= db.gravity * dt;
+      db.mesh.position.x += db.vx * dt;
+      db.mesh.position.y += db.vy * dt;
+      db.mesh.position.z += db.vz * dt;
+      db.mesh.rotation.x += db.rx * dt;
+      db.mesh.rotation.y += db.ry * dt;
+      db.mesh.rotation.z += db.rz * dt;
+
+      if (db.mesh.position.y < db.groundY) {
+        db.mesh.position.y = db.groundY;
+        if (Math.abs(db.vy) > 1.2) {
+          db.vy = -db.vy * 0.42;
+          db.vx *= 0.68;
+          db.vz *= 0.68;
+          db.rx *= 0.6;
+          db.ry *= 0.6;
+          db.rz *= 0.6;
+        } else {
+          db.vy = 0;
+          db.vx *= Math.pow(0.08, dt);
+          db.vz *= Math.pow(0.08, dt);
+          db.rx *= Math.pow(0.05, dt);
+          db.ry *= Math.pow(0.05, dt);
+          db.rz *= Math.pow(0.05, dt);
+        }
+      }
+
+      // Fade scale smoothly only in final 35% of life so chunks sit solidly on the ice after shattering
+      const remaining = 1 - db.life / db.maxLife;
+      const sc = remaining < 0.35 ? Math.max(0.01, remaining / 0.35) : 1;
+      db.mesh.scale.setScalar(db.startScale * sc);
+    }
+  }
+
+  private updateSnow(dt: number): void {
+    const phase = this.mode === 'TITLE_MENU' ? 'DUSK' : this.getPhase();
+    const wind = (phase === 'NIGHT' ? 2.4 : phase === 'DUSK' ? 1.4 : 0.8) * this.currentLevel.theme.windMultiplier;
+    const count = this.snowPositions.length / 3;
+    for (let i = 0; i < count; i++) {
+      const speed = this.snowVel[i * 2];
+      const sway = this.snowVel[i * 2 + 1];
+      let x = this.snowPositions[i * 3];
+      let y = this.snowPositions[i * 3 + 1];
+      let z = this.snowPositions[i * 3 + 2];
+      y -= speed * (0.8 + wind * 0.4) * dt;
+      x += Math.sin(this.elapsed * 0.8 + sway) * 0.65 * dt - wind * 0.4 * dt;
+      if (y < 0) {
+        y = 17 + Math.random() * 2;
+        x = this.px + (Math.random() - 0.5) * 40;
+        z = this.pz + (Math.random() - 0.5) * 40;
+      }
+      this.snowPositions[i * 3] = x;
+      this.snowPositions[i * 3 + 1] = y;
+      this.snowPositions[i * 3 + 2] = z;
+    }
+    this.snowPoints.geometry.attributes.position.needsUpdate = true;
+  }
+
+  private triggerLevelComplete(): void {
+    const lv = this.currentLevel;
+    let stars = 1;
+    if (this.stats.fishCaught >= lv.starFishGoal) stars += 1;
+    if (this.stats.snowmenMelted >= lv.starMeltGoal) stars += 1;
+    this.levelStarsEarned = stars;
+    this.mode = 'LEVEL_COMPLETE';
+    this.saveBest();
+    sound.playDawn();
+    this.onLevelComplete?.(lv.id, stars);
+    this.emitHud(true);
+  }
+
+  private triggerGameOver(reason: string, reasonKey: 'froze' | 'tent' | 'snowmen'): void {
+    this.mode = 'GAME_OVER';
+    this.gameOverReason = reason;
+    this.gameOverReasonKey = reasonKey;
+    this.saveBest();
+    sound.playGameOver();
+    this.emitHud(true);
+  }
+
+  // ==================== EVENTS ====================
+
+  private handleResize = (): void => {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  };
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    this.pointerDownPos.x = e.clientX;
+    this.pointerDownPos.y = e.clientY;
+  };
+
+  private handlePointerUp = (e: PointerEvent): void => {
+    if (this.mode !== 'PLAYING') return;
+    // Ignore drag gestures meant for rotating the 360° camera
+    if (Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y) > 10) return;
+
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    this.ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.ndc, this.camera);
+    const hit = new THREE.Vector3();
+    if (!this.raycaster.ray.intersectPlane(_groundPlane, hit)) return;
+
+    sound.unlock();
+    if (this.selectedTool !== 'act' && this.selectedTool !== 'eat') {
+      const gx = Math.round(hit.x / GRID_STEP);
+      const gz = Math.round(hit.z / GRID_STEP);
+      this.tryPlace(this.selectedTool, gx, gz, gx * GRID_STEP, gz * GRID_STEP);
+    } else if (this.fishingActive && this.fishingPhase === 'bite') {
+      this.reelInFish();
+    } else {
+      const sm = this.snowmen.find((s) => s.melting <= 0 && dist2(hit.x, hit.z, s.x, s.z) < 1.55);
+      if (sm && dist2(this.px, this.pz, sm.x, sm.z) <= MELEE_RANGE + 0.25) {
+        this.hitSnowman(sm);
+      } else {
+        const node = this.nodes.find((n) => n.amount > 0 && dist2(hit.x, hit.z, n.x, n.z) < 1.8);
+        if (node && dist2(this.px, this.pz, node.x, node.z) < 3.4) {
+          this.gatherNode(node);
+        }
+      }
+    }
+  };
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+      e.preventDefault();
+    }
+    this.keys.add(e.code);
+    if (this.mode === 'TITLE_MENU' && !this.titleStartBlocked && (e.code === 'Enter' || e.code === 'Space')) {
+      this.startGame();
+      return;
+    }
+    if (e.code === 'Escape' || e.code === 'KeyP') {
+      this.togglePause();
+      return;
+    }
+    if (e.code === 'KeyM') {
+      this.toggleMute();
+      return;
+    }
+    if (this.mode !== 'PLAYING') return;
+    if (e.code === 'Digit1') this.selectTool('act');
+    else if (e.code === 'Digit2') this.selectTool('snow_wall');
+    else if (e.code === 'Digit3') this.selectTool('ice_block');
+    else if (e.code === 'Digit4') this.selectTool('campfire');
+    else if (e.code === 'Digit5') this.selectTool('ice_hole');
+    else if (e.code === 'Digit6' || e.code === 'KeyQ') this.eatFish();
+    else if (e.code === 'KeyC') this.toggleSit();
+    else if (e.code === 'KeyF') this.toggleTorch();
+    else if (e.code === 'KeyR' && (this.selectedTool === 'snow_wall' || this.selectedTool === 'ice_block')) this.rotateBuild();
+    else if (e.code === 'Space' || e.code === 'KeyE') this.triggerPrimaryAction();
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    this.keys.delete(e.code);
+  };
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+  };
+
+  private bindEvents(): void {
+    window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
+  }
+
+  public dispose(): void {
+    this.destroyed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    for (const fm of this.family) {
+      this.scene.remove(fm.rig.root);
+      disposeObject3D(fm.rig.root);
+    }
+    this.family = [];
+    this.controls.dispose();
+    this.textures.dispose();
+    this.sharedParticleGeo.dispose();
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentElement === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+  }
+}
