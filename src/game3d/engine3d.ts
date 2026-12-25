@@ -272,10 +272,12 @@ export class Frosthole3DEngine {
   private torchLit = false;
   private torchFuel = 0; // 0..100
   private wolfHowlTimer = 9;
+  private dogBarkTimer = 11;
   private swingTimer = 0;
   private attackCooldownTimer = 0;
   private readonly attackCooldownDuration = 0.42;
   private stepDustTimer = 0;
+  private stepSoundTimer = 0;
   private tourPaused = false;
   private titleStartBlocked = false;
 
@@ -856,6 +858,8 @@ export class Frosthole3DEngine {
     this.torchLit = false;
     this.torchFuel = 0;
     this.wolfHowlTimer = 8;
+    this.dogBarkTimer = 10;
+    this.stepSoundTimer = 0;
     this.pHp = 100;
     this.pWarmth = 100;
     this.pSitting = true;
@@ -2031,6 +2035,22 @@ export class Frosthole3DEngine {
         }
       }
 
+      // Loyal camp dog barks to warn when a snowman closes in during dusk/night
+      if ((phase === 'NIGHT' || phase === 'DUSK') && this.snowmen.length > 0) {
+        this.dogBarkTimer -= dt;
+        const threatNear = this.snowmen.some((s) => s.melting <= 0 && dist2(this.px, this.pz, s.x, s.z) < 11.5);
+        if (threatNear && this.dogBarkTimer <= 0) {
+          this.dogBarkTimer = 15 + Math.random() * 8;
+          sound.playDogBark(0.82);
+        }
+      } else if (phase === 'DAY' && this.day >= 1) {
+        this.dogBarkTimer -= dt;
+        if (this.dogBarkTimer <= 0) {
+          this.dogBarkTimer = 28 + Math.random() * 14;
+          sound.playDogBark(0.32);
+        }
+      }
+
       const fireRatio = Math.max(this.getFireRatio(), this.torchLit ? 0.55 : 0);
       const windLevel = phase === 'NIGHT' ? 0.96 : phase === 'DUSK' ? 0.5 : 0.2;
       sound.updateAmbience(dt, windLevel, fireRatio, true);
@@ -2208,14 +2228,20 @@ export class Frosthole3DEngine {
       this.pFacing += diff * Math.min(1, dt * 12);
       this.pWalkPhase += dt * 10;
 
-      // Subtle snow puffs kicked up behind running boots
+      // Subtle snow puffs kicked up behind running boots + real snow footstep sound
       this.stepDustTimer -= dt;
       if (this.stepDustTimer <= 0) {
         this.stepDustTimer = 0.16;
         this.spawnBurst(this.px - moveX * 0.25, 0.08, this.pz - moveZ * 0.25, 0xe8f5fc, 1, 0.9);
       }
+      this.stepSoundTimer -= dt;
+      if (this.stepSoundTimer <= 0) {
+        this.stepSoundTimer = 0.31;
+        sound.playSnowStep(0.36);
+      }
     } else {
       this.pWalkPhase = 0;
+      this.stepSoundTimer = 0.08;
     }
 
     if (this.attackCooldownTimer > 0) {

@@ -1,14 +1,39 @@
 /**
- * Procedural Web Audio synthesizer for cozy crackling fire, arctic wind,
- * fishing plops/splashes, snow/ice building thuds, and gentle chimes.
+ * Hybrid Web Audio engine combining real compact MP3 field recordings
+ * (campfire crackle, wolf howl, dog bark, snow footsteps, water/fishing splashes)
+ * with light procedural chimes and fallback cues.
  */
+type SampleName =
+  | 'fire'
+  | 'wolf'
+  | 'dog'
+  | 'step1'
+  | 'step2'
+  | 'fishingCast'
+  | 'fishingSplash';
+
+const SAMPLE_URLS: Record<SampleName, string> = {
+  fire: '/sounds/fire.mp3',
+  wolf: '/sounds/wolf.mp3',
+  dog: '/sounds/dog.mp3',
+  step1: '/sounds/snow-step-1.mp3',
+  step2: '/sounds/snow-step-2.mp3',
+  fishingCast: '/sounds/fishing-cast.mp3',
+  fishingSplash: '/sounds/fishing-splash.mp3',
+};
+
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
   private fireGain: GainNode | null = null;
+  private fireLoopGain: GainNode | null = null;
+  private fireLoopStarted = false;
   private masterGain: GainNode | null = null;
+  private samples: Partial<Record<SampleName, AudioBuffer>> = {};
+  private samplesLoading = false;
+  private nextStepIdx = 0;
   private muted = false;
   private initialized = false;
   private crackleTimer = 0;
@@ -18,6 +43,9 @@ class SoundEngine {
       if (this.ctx && this.ctx.state === 'suspended') {
         void this.ctx.resume();
       }
+      if (!this.samplesLoading && Object.keys(this.samples).length === 0) {
+        void this.loadSamples();
+      }
       return;
     }
     try {
@@ -25,10 +53,10 @@ class SoundEngine {
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.muted ? 0 : 0.48;
+      this.masterGain.gain.value = this.muted ? 0 : 0.56;
       this.masterGain.connect(this.ctx.destination);
 
-      // Shared white noise buffer (2 seconds)
+      // Shared white noise buffer (2 seconds) for soft wind & fallbacks
       const sr = this.ctx.sampleRate;
       this.noiseBuffer = this.ctx.createBuffer(1, sr * 2, sr);
       const data = this.noiseBuffer.getChannelData(0);
@@ -51,24 +79,82 @@ class SoundEngine {
       this.windGain.connect(this.masterGain);
       windSrc.start();
 
-      // Continuous soft hearth warmth rumble
+      // Subtle warm hearth rumble under the real crackling fire recording
       const fireSrc = this.ctx.createBufferSource();
       fireSrc.buffer = this.noiseBuffer;
       fireSrc.loop = true;
       const fireFilter = this.ctx.createBiquadFilter();
       fireFilter.type = 'lowpass';
-      fireFilter.frequency.value = 240;
+      fireFilter.frequency.value = 210;
       this.fireGain = this.ctx.createGain();
-      this.fireGain.gain.value = 0.02;
+      this.fireGain.gain.value = 0.015;
       fireSrc.connect(fireFilter);
       fireFilter.connect(this.fireGain);
       this.fireGain.connect(this.masterGain);
       fireSrc.start();
 
+      // Dedicated gain node for the real crackling fire.mp3 loop
+      this.fireLoopGain = this.ctx.createGain();
+      this.fireLoopGain.gain.value = 0;
+      this.fireLoopGain.connect(this.masterGain);
+
       this.initialized = true;
+      void this.loadSamples();
     } catch {
       // Ignore audio failures on restricted devices
     }
+  }
+
+  private async loadSamples(): Promise<void> {
+    if (!this.ctx || this.samplesLoading) return;
+    this.samplesLoading = true;
+    const entries = Object.entries(SAMPLE_URLS) as Array<[SampleName, string]>;
+    await Promise.all(
+      entries.map(async ([name, url]) => {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) return;
+          const buf = await res.arrayBuffer();
+          if (!this.ctx) return;
+          const decoded = await this.ctx.decodeAudioData(buf);
+          this.samples[name] = decoded;
+          if (name === 'fire') {
+            this.startFireLoop();
+          }
+        } catch {
+          // Keep procedural fallback silently if a sample cannot load
+        }
+      })
+    );
+  }
+
+  private startFireLoop(): void {
+    if (!this.ctx || !this.fireLoopGain || this.fireLoopStarted || !this.samples.fire) return;
+    try {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.samples.fire;
+      src.loop = true;
+      src.connect(this.fireLoopGain);
+      src.start();
+      this.fireLoopStarted = true;
+    } catch {
+      // Ignore loop start errors
+    }
+  }
+
+  private playSample(name: SampleName, volume: number, rate = 1, offset = 0): boolean {
+    if (!this.ctx || !this.masterGain || this.muted) return false;
+    const buffer = this.samples[name];
+    if (!buffer) return false;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.value = rate;
+    const gain = this.ctx.createGain();
+    gain.gain.value = volume;
+    src.connect(gain);
+    gain.connect(this.masterGain);
+    src.start(this.ctx.currentTime, Math.max(0, Math.min(offset, buffer.duration - 0.05)));
+    return true;
   }
 
   public isMuted(): boolean {
@@ -78,7 +164,7 @@ class SoundEngine {
   public toggleMute(): boolean {
     this.muted = !this.muted;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 0.48, this.ctx.currentTime, 0.04);
+      this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 0.56, this.ctx.currentTime, 0.04);
     }
     return this.muted;
   }
@@ -86,13 +172,19 @@ class SoundEngine {
   public updateAmbience(dt: number, windIntensity: number, fireProximity: number, active: boolean): void {
     if (!this.ctx || !this.windGain || !this.fireGain || !this.windFilter) return;
     const now = this.ctx.currentTime;
-    const targetWind = active ? 0.02 + windIntensity * 0.085 : 0.015;
-    const targetFire = active ? fireProximity * 0.055 : 0.01;
+    const targetWind = active ? 0.018 + windIntensity * 0.07 : 0.012;
+    const targetFireBed = active ? fireProximity * 0.035 : 0.008;
     this.windGain.gain.setTargetAtTime(targetWind, now, 0.25);
     this.windFilter.frequency.setTargetAtTime(260 + windIntensity * 320, now, 0.35);
-    this.fireGain.gain.setTargetAtTime(targetFire, now, 0.15);
+    this.fireGain.gain.setTargetAtTime(targetFireBed, now, 0.18);
 
-    if (active && fireProximity > 0.25 && !this.muted) {
+    if (this.fireLoopGain) {
+      const targetRealFire = active ? Math.min(1, fireProximity * 1.15) * 0.9 : 0.18;
+      this.fireLoopGain.gain.setTargetAtTime(targetRealFire, now, 0.22);
+    }
+
+    // Only synthesize extra pops if the real fire sample hasn't loaded yet
+    if (!this.fireLoopStarted && active && fireProximity > 0.25 && !this.muted) {
       this.crackleTimer -= dt;
       if (this.crackleTimer <= 0) {
         this.crackleTimer = 0.35 + Math.random() * 1.1;
@@ -157,9 +249,24 @@ class SoundEngine {
   }
 
   public playIgnite(): void {
-    this.playNoiseBurst(0.28, 650, 0.26, 'bandpass');
-    this.playTone(190, 320, 0.18, 'triangle', 0.11);
-    this.playTone(392, 523, 0.16, 'sine', 0.09, 0.07);
+    this.playSample('fire', 0.85, 1.05, 0.2);
+    this.playNoiseBurst(0.28, 650, 0.2, 'bandpass');
+    this.playTone(190, 320, 0.18, 'triangle', 0.09);
+    this.playTone(392, 523, 0.16, 'sine', 0.08, 0.07);
+  }
+
+  public playSnowStep(volume = 0.36): void {
+    const sample: SampleName = this.nextStepIdx === 0 ? 'step1' : 'step2';
+    this.nextStepIdx = 1 - this.nextStepIdx;
+    const rate = 0.92 + Math.random() * 0.16;
+    if (!this.playSample(sample, volume, rate)) {
+      this.playNoiseBurst(0.085, 780 + Math.random() * 180, volume * 0.45, 'bandpass');
+    }
+  }
+
+  public playDogBark(volume = 0.78): void {
+    const rate = 0.95 + Math.random() * 0.1;
+    this.playSample('dog', volume, rate);
   }
 
   public playGather(kind: 'snow' | 'ice' | 'wood'): void {
@@ -176,22 +283,28 @@ class SoundEngine {
   }
 
   public playCast(): void {
-    this.playTone(460, 170, 0.14, 'sine', 0.14);
-    this.playNoiseBurst(0.09, 1200, 0.12, 'bandpass');
+    if (!this.playSample('fishingCast', 0.58, 0.94 + Math.random() * 0.14)) {
+      this.playNoiseBurst(0.09, 1200, 0.12, 'bandpass');
+    }
+    this.playTone(460, 170, 0.14, 'sine', 0.1);
   }
 
   public playBite(): void {
-    this.playNoiseBurst(0.14, 1500, 0.22, 'bandpass');
-    this.playTone(587.33, 660, 0.12, 'sine', 0.16);
-    this.playTone(880, 987.77, 0.16, 'sine', 0.14, 0.09);
+    if (!this.playSample('fishingSplash', 0.65, 1.0 + Math.random() * 0.12)) {
+      this.playNoiseBurst(0.14, 1500, 0.22, 'bandpass');
+    }
+    this.playTone(587.33, 660, 0.12, 'sine', 0.13);
+    this.playTone(880, 987.77, 0.16, 'sine', 0.11, 0.09);
   }
 
   public playCatchFish(): void {
-    this.playNoiseBurst(0.18, 1700, 0.15, 'bandpass');
-    this.playTone(523.25, 523.25, 0.12, 'triangle', 0.13, 0);
-    this.playTone(659.25, 659.25, 0.13, 'triangle', 0.13, 0.07);
-    this.playTone(783.99, 783.99, 0.22, 'triangle', 0.15, 0.14);
-    this.playTone(1046.5, 1046.5, 0.28, 'sine', 0.12, 0.22);
+    if (!this.playSample('fishingSplash', 0.72, 0.92 + Math.random() * 0.1)) {
+      this.playNoiseBurst(0.18, 1700, 0.15, 'bandpass');
+    }
+    this.playTone(523.25, 523.25, 0.12, 'triangle', 0.12, 0);
+    this.playTone(659.25, 659.25, 0.13, 'triangle', 0.12, 0.07);
+    this.playTone(783.99, 783.99, 0.22, 'triangle', 0.14, 0.14);
+    this.playTone(1046.5, 1046.5, 0.28, 'sine', 0.11, 0.22);
   }
 
   public playHitSnowman(): void {
@@ -237,6 +350,9 @@ class SoundEngine {
 
   public playWolfHowl(intensity = 1): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
+    if (this.playSample('wolf', 0.72 * intensity, 0.94 + Math.random() * 0.12)) {
+      return;
+    }
     const baseNow = this.ctx.currentTime;
 
     const triggerVoice = (delay: number, pitchMult: number, vol: number) => {
@@ -303,8 +419,9 @@ class SoundEngine {
 
   public playTorchToggle(lit: boolean): void {
     if (lit) {
-      this.playNoiseBurst(0.22, 820, 0.26, 'bandpass');
-      this.playTone(240, 460, 0.16, 'triangle', 0.11);
+      this.playSample('fire', 0.75, 1.15, 0.35);
+      this.playNoiseBurst(0.22, 820, 0.22, 'bandpass');
+      this.playTone(240, 460, 0.16, 'triangle', 0.09);
     } else {
       this.playNoiseBurst(0.14, 1400, 0.12, 'lowpass');
       this.playTone(260, 110, 0.12, 'sine', 0.08);
