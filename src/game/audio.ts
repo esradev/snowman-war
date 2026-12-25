@@ -12,14 +12,16 @@ type SampleName =
   | 'fishingCast'
   | 'fishingSplash';
 
+const SOUND_BASE = `${import.meta.env.BASE_URL}sounds/`;
+
 const SAMPLE_URLS: Record<SampleName, string> = {
-  fire: '/sounds/fire.mp3',
-  wolf: '/sounds/wolf.mp3',
-  dog: '/sounds/dog.mp3',
-  step1: '/sounds/snow-step-1.mp3',
-  step2: '/sounds/snow-step-2.mp3',
-  fishingCast: '/sounds/fishing-cast.mp3',
-  fishingSplash: '/sounds/fishing-splash.mp3',
+  fire: `${SOUND_BASE}fire.mp3`,
+  wolf: `${SOUND_BASE}wolf.mp3`,
+  dog: `${SOUND_BASE}dog.mp3`,
+  step1: `${SOUND_BASE}snow-step-1.mp3`,
+  step2: `${SOUND_BASE}snow-step-2.mp3`,
+  fishingCast: `${SOUND_BASE}fishing-cast.mp3`,
+  fishingSplash: `${SOUND_BASE}fishing-splash.mp3`,
 };
 
 class SoundEngine {
@@ -106,26 +108,33 @@ class SoundEngine {
   }
 
   private async loadSamples(): Promise<void> {
-    if (!this.ctx || this.samplesLoading) return;
+    const isClosed = () => !this.ctx || this.ctx.state === 'closed';
+    if (isClosed() || this.samplesLoading) return;
     this.samplesLoading = true;
-    const entries = Object.entries(SAMPLE_URLS) as Array<[SampleName, string]>;
-    await Promise.all(
-      entries.map(async ([name, url]) => {
-        try {
-          const res = await fetch(url);
-          if (!res.ok) return;
-          const buf = await res.arrayBuffer();
-          if (!this.ctx) return;
-          const decoded = await this.ctx.decodeAudioData(buf);
-          this.samples[name] = decoded;
-          if (name === 'fire') {
-            this.startFireLoop();
+    try {
+      const entries = Object.entries(SAMPLE_URLS) as Array<[SampleName, string]>;
+      await Promise.all(
+        entries.map(async ([name, url]) => {
+          if (this.samples[name]) return;
+          try {
+            const res = await fetch(url);
+            if (!res.ok) return;
+            const buf = await res.arrayBuffer();
+            if (isClosed()) return;
+            const decoded = await this.ctx!.decodeAudioData(buf);
+            if (isClosed()) return;
+            this.samples[name] = decoded;
+            if (name === 'fire') {
+              this.startFireLoop();
+            }
+          } catch {
+            // Keep procedural fallback silently if a sample cannot load
           }
-        } catch {
-          // Keep procedural fallback silently if a sample cannot load
-        }
-      })
-    );
+        })
+      );
+    } finally {
+      this.samplesLoading = false;
+    }
   }
 
   private startFireLoop(): void {

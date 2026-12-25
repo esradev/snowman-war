@@ -7,6 +7,7 @@ import {
   CircleDot,
   Fish,
   Flame,
+  Hammer,
   Hand,
   Heart,
   Home,
@@ -15,6 +16,7 @@ import {
   Settings,
   Shield,
   Sunrise,
+  Trash2,
   X,
 } from 'lucide-react';
 import { TRANSLATIONS, isRtl, type Language } from '../game/i18n';
@@ -60,6 +62,7 @@ interface HudOverlayProps {
   onAttack: () => void;
   onRotateWall: () => void;
   onToggleTorch: () => void;
+  onRemoveNearest: () => void;
   onOpenSettings: () => void;
   onMoveVector: (x: number, y: number) => void;
 }
@@ -79,6 +82,7 @@ export function HudOverlay({
   onAttack,
   onRotateWall,
   onToggleTorch,
+  onRemoveNearest,
   onOpenSettings,
   onMoveVector,
 }: HudOverlayProps) {
@@ -383,21 +387,36 @@ export function HudOverlay({
           {/* Right-Thumb Attack & Contextual Action Cluster */}
           <div data-tour="actions" className="pointer-events-auto relative flex items-end gap-2.5">
             <div className="mb-1 flex flex-col items-center gap-2">
-              {/* Compact icon-only Take Fire button — shown ONLY when near fire */}
-              {!isBuilding && hud.nearFire && (
-                <button
-                  type="button"
-                  onClick={onToggleTorch}
-                  aria-label={t.controls.torchAria}
-                  title={hud.torchLit ? t.controls.torchLabel : t.controls.takeFireLabel}
-                  className={`flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 shadow-lg transition-transform active:scale-90 ${
-                    hud.torchLit
-                      ? 'border-[#ffcf87] bg-[#e07124] text-[#fff6e5] shadow-[0_0_14px_rgba(255,155,56,0.55)] hover:bg-[#ef7e30]'
-                      : 'border-[#f5b459] bg-[#1a140d]/92 text-[#ffbe55] shadow-[0_0_12px_rgba(245,169,66,0.35)] hover:bg-[#2b2013]'
-                  }`}
-                >
-                  <Flame className="h-5 w-5" />
-                </button>
+              {/* Compact contextual icon-only buttons — shown ONLY near fire or removable obstacle */}
+              {!isBuilding && (hud.nearFire || hud.nearRemovable) && (
+                <div className="flex items-center gap-1.5">
+                  {hud.nearRemovable && (
+                    <button
+                      type="button"
+                      onClick={onRemoveNearest}
+                      aria-label={t.controls.removeAria}
+                      title={t.controls.removeLabel}
+                      className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 border-[#ff9c9c]/85 bg-[#2a1316]/92 text-[#ffb0a8] shadow-[0_0_12px_rgba(235,87,87,0.3)] transition-transform hover:bg-[#421c21] active:scale-90"
+                    >
+                      <Trash2 className="h-4.5 w-4.5" />
+                    </button>
+                  )}
+                  {hud.nearFire && (
+                    <button
+                      type="button"
+                      onClick={onToggleTorch}
+                      aria-label={t.controls.torchAria}
+                      title={hud.torchLit ? t.controls.torchLabel : t.controls.takeFireLabel}
+                      className={`flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 shadow-lg transition-transform active:scale-90 ${
+                        hud.torchLit
+                          ? 'border-[#ffcf87] bg-[#e07124] text-[#fff6e5] shadow-[0_0_14px_rgba(255,155,56,0.55)] hover:bg-[#ef7e30]'
+                          : 'border-[#f5b459] bg-[#1a140d]/92 text-[#ffbe55] shadow-[0_0_12px_rgba(245,169,66,0.35)] hover:bg-[#2b2013]'
+                      }`}
+                    >
+                      <Flame className="h-4.5 w-4.5" />
+                    </button>
+                  )}
+                </div>
               )}
 
               {/* Dedicated Pickaxe Attack mini-button with SVG cooldown / torch fuel ring */}
@@ -453,6 +472,8 @@ export function HudOverlay({
               >
                 {isBite || hud.actionKey === 'fish' || hud.actionKey === 'pull' ? (
                   <Fish className="h-6 w-6" />
+                ) : hud.actionKey === 'build' ? (
+                  <Hammer className="h-6 w-6" />
                 ) : isHit ? (
                   <Pickaxe className="h-6 w-6" />
                 ) : hud.actionKey === 'stoke' || hud.actionKey === 'warm' ? (

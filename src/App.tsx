@@ -193,6 +193,7 @@ export default function App() {
           onAttack={() => engineRef.current?.triggerAttack()}
           onRotateWall={() => engineRef.current?.rotateBuild()}
           onToggleTorch={() => engineRef.current?.toggleTorch()}
+          onRemoveNearest={() => engineRef.current?.triggerRemoveNearest()}
           onOpenSettings={openSettings}
           onMoveVector={(x, y) => engineRef.current?.setMoveVector(x, y)}
         />

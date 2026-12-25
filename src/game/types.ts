@@ -179,7 +179,7 @@ export interface HudSnapshot {
   promptBuildId?: Exclude<ToolId, 'act' | 'eat'>;
   promptResource?: ResourceType;
   actionLabel: string;
-  actionKey: 'act' | 'place' | 'reel' | 'hit' | 'pull' | 'fish' | 'stoke' | 'warm' | 'stand' | 'gather' | 'sit';
+  actionKey: 'act' | 'place' | 'reel' | 'hit' | 'pull' | 'fish' | 'stoke' | 'warm' | 'stand' | 'gather' | 'sit' | 'build' | 'remove';
   attackCooldown: number; // 0 ready .. 1 just swung
   muted: boolean;
   zoom: number;
@@ -199,6 +199,8 @@ export interface HudSnapshot {
   torchFuel: number;
   phaseTimeLeft: number; // seconds until next phase milestone (nightfall / dawn / next day)
   snowmanPointers: Array<{ x: number; y: number; angleDeg: number }>;
+  nearRemovable: boolean;
+  isConstructing: boolean;
 }
 
 export interface BuildRecipe {

@@ -31,6 +31,7 @@ import {
   createCampHomeModel,
   createCampfireModel,
   createCamperModel,
+  createDogModel,
   createFamilyMemberModel,
   createFishModel,
   createIceBlockModel,
@@ -44,6 +45,7 @@ import {
   disposeObject3D,
   type CampfireRig,
   type CamperRig,
+  type DogRig,
   type FamilyRig,
   type FamilyRole,
   type SnowmanRig,
@@ -83,6 +85,12 @@ interface Structure3D {
   group: THREE.Group;
   campfire?: CampfireRig;
   tent?: TentRig;
+  buildProgress?: number; // undefined or >= 1 => built; < 1 => under construction
+  buildDuration?: number;
+  removeProgress?: number; // 0..1 when dismantling
+  scaffoldGroup?: THREE.Group;
+  progressBg?: THREE.Mesh;
+  progressFill?: THREE.Mesh;
 }
 
 interface ResourceNode3D {
@@ -165,6 +173,20 @@ interface FamilyMember3D {
   waitTimer: number;
   enterProgress: number; // 0 = outside, 1 = safely inside tent
   waveTimer: number;
+}
+
+interface Dog3D {
+  rig: DogRig;
+  x: number;
+  z: number;
+  facing: number;
+  walkPhase: number;
+  attackCooldown: number;
+  barkCooldown: number;
+  lungeTimer: number;
+  waitTimer: number;
+  targetX: number;
+  targetZ: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -253,6 +275,7 @@ export class Frosthole3DEngine {
   private particles: Particle3D[] = [];
   private debris: Debris3D[] = [];
   private family: FamilyMember3D[] = [];
+  private dog: Dog3D | null = null;
   private sharedParticleGeo = new THREE.BoxGeometry(0.16, 0.16, 0.16);
 
   // Player state
@@ -278,6 +301,9 @@ export class Frosthole3DEngine {
   private readonly attackCooldownDuration = 0.42;
   private stepDustTimer = 0;
   private stepSoundTimer = 0;
+  private activeTask: { kind: 'build' | 'remove'; targetId: number } | null = null;
+  private taskFxTimer = 0;
+  private taskHammerAnim = 0;
   private tourPaused = false;
   private titleStartBlocked = false;
 
@@ -370,7 +396,7 @@ export class Frosthole3DEngine {
     this.controls.minPolarAngle = 0.34;
     this.controls.maxPolarAngle = 1.24;
     this.controls.minDistance = 6.5;
-    this.controls.maxDistance = 28;
+    this.controls.maxDistance = 36;
     // Unrestricted 360° rotation so player can view every side of the Iceland camp!
     this.controls.minAzimuthAngle = -Infinity;
     this.controls.maxAzimuthAngle = Infinity;
@@ -385,15 +411,15 @@ export class Frosthole3DEngine {
     this.scene.add(this.hemiLight);
 
     this.keyLight = new THREE.DirectionalLight(0xffebd0, 1.55);
-    this.keyLight.position.set(16, 22, 14);
+    this.keyLight.position.set(22, 28, 18);
     this.keyLight.castShadow = !this.isSoftwareGl;
     this.keyLight.shadow.mapSize.set(1024, 1024);
     this.keyLight.shadow.camera.near = 2;
-    this.keyLight.shadow.camera.far = 65;
-    this.keyLight.shadow.camera.left = -22;
-    this.keyLight.shadow.camera.right = 22;
-    this.keyLight.shadow.camera.top = 22;
-    this.keyLight.shadow.camera.bottom = -22;
+    this.keyLight.shadow.camera.far = 85;
+    this.keyLight.shadow.camera.left = -34;
+    this.keyLight.shadow.camera.right = 34;
+    this.keyLight.shadow.camera.top = 34;
+    this.keyLight.shadow.camera.bottom = -34;
     this.keyLight.shadow.bias = -0.0005;
     this.keyLight.shadow.normalBias = 0.02;
     this.scene.add(this.keyLight);
@@ -502,7 +528,7 @@ export class Frosthole3DEngine {
 
     // 360° curving Aurora Borealis ribbons high in the arctic night sky
     for (let i = 0; i < 2; i++) {
-      const geo = new THREE.CylinderGeometry(36 + i * 8, 36 + i * 8, 12, 48, 1, true, i * 1.4, Math.PI * 1.2);
+      const geo = new THREE.CylinderGeometry(44 + i * 9, 44 + i * 9, 14, 48, 1, true, i * 1.4, Math.PI * 1.2);
       const mat = new THREE.MeshBasicMaterial({
         map: this.textures.aurora,
         transparent: true,
@@ -512,19 +538,19 @@ export class Frosthole3DEngine {
         blending: THREE.AdditiveBlending,
       });
       const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.y = 19 + i * 3;
+      mesh.position.y = 22 + i * 3;
       this.scene.add(mesh);
       this.auroraMeshes.push(mesh);
     }
 
     // Drifting 3D snowfall particle cloud
-    const snowCount = 340;
+    const snowCount = 360;
     this.snowPositions = new Float32Array(snowCount * 3);
     this.snowVel = new Float32Array(snowCount * 2);
     for (let i = 0; i < snowCount; i++) {
-      this.snowPositions[i * 3] = (Math.random() - 0.5) * 44;
-      this.snowPositions[i * 3 + 1] = Math.random() * 18;
-      this.snowPositions[i * 3 + 2] = (Math.random() - 0.5) * 44;
+      this.snowPositions[i * 3] = (Math.random() - 0.5) * 58;
+      this.snowPositions[i * 3 + 1] = Math.random() * 19;
+      this.snowPositions[i * 3 + 2] = (Math.random() - 0.5) * 58;
       this.snowVel[i * 2] = 0.8 + Math.random() * 1.2; // fall speed
       this.snowVel[i * 2 + 1] = Math.random() * Math.PI * 2; // sway phase
     }
@@ -598,21 +624,28 @@ export class Frosthole3DEngine {
   }
 
   private rebuildEnvironmentForLevel(level: LevelConfig): void {
-    // Dispose old biome geometry/materials cleanly (never touching shared textures or materials)
+    // Dispose old biome geometry/materials cleanly with deduplication (never touching shared textures or materials)
+    const oldGeos = new Set<THREE.BufferGeometry>();
+    const oldMats = new Set<THREE.Material>();
     while (this.envGroup.children.length > 0) {
       const child = this.envGroup.children[0];
       this.envGroup.remove(child);
       child.traverse((obj) => {
         if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh) {
-          obj.geometry.dispose();
+          oldGeos.add(obj.geometry);
           const m = obj.material;
-          if (m !== this.iceMat && m !== this.snowMat && m !== this.rockMat) {
-            if (Array.isArray(m)) m.forEach((mat) => mat.dispose());
-            else m.dispose();
+          if (Array.isArray(m)) {
+            m.forEach((mat) => {
+              if (mat !== this.iceMat && mat !== this.snowMat && mat !== this.rockMat) oldMats.add(mat);
+            });
+          } else if (m && m !== this.iceMat && m !== this.snowMat && m !== this.rockMat) {
+            oldMats.add(m);
           }
         }
       });
     }
+    oldGeos.forEach((g) => g.dispose());
+    oldMats.forEach((m) => m.dispose());
     this.landmarkColliders = [];
     this.builtEnvLevelId = level.id;
 
@@ -627,7 +660,7 @@ export class Frosthole3DEngine {
     lake.receiveShadow = true;
     this.envGroup.add(lake);
 
-    const shoreRing = new THREE.Mesh(new THREE.RingGeometry(rLake + 2.4, 92, segs), this.snowMat);
+    const shoreRing = new THREE.Mesh(new THREE.RingGeometry(rLake + 2.4, 112, segs), this.snowMat);
     shoreRing.rotation.x = -Math.PI / 2;
     shoreRing.position.y = 0.04;
     shoreRing.receiveShadow = true;
@@ -829,12 +862,28 @@ export class Frosthole3DEngine {
     this.gameOverReason = null;
     this.gameOverReasonKey = null;
 
-    // Clear existing dynamic objects
-    for (const s of this.structures) this.scene.remove(s.group);
-    for (const n of this.nodes) this.scene.remove(n.group);
-    for (const sm of this.snowmen) this.scene.remove(sm.rig.root);
-    for (const fd of this.fishDrops) this.scene.remove(fd.mesh);
-    for (const pt of this.particles) this.scene.remove(pt.mesh);
+    // Clear existing dynamic objects & dispose owned GPU resources
+    for (const s of this.structures) {
+      this.clearStructureTaskVisuals(s);
+      this.scene.remove(s.group);
+      disposeObject3D(s.group);
+    }
+    for (const n of this.nodes) {
+      this.scene.remove(n.group);
+      disposeObject3D(n.group);
+    }
+    for (const sm of this.snowmen) {
+      this.scene.remove(sm.rig.root);
+      disposeObject3D(sm.rig.root);
+    }
+    for (const fd of this.fishDrops) {
+      this.scene.remove(fd.mesh);
+      disposeObject3D(fd.mesh);
+    }
+    for (const pt of this.particles) {
+      this.scene.remove(pt.mesh);
+      (pt.mesh.material as THREE.Material).dispose();
+    }
     for (const db of this.debris) {
       this.scene.remove(db.mesh);
       db.mesh.geometry.dispose();
@@ -843,6 +892,11 @@ export class Frosthole3DEngine {
     for (const fm of this.family) {
       this.scene.remove(fm.rig.root);
       disposeObject3D(fm.rig.root);
+    }
+    if (this.dog) {
+      this.scene.remove(this.dog.rig.root);
+      disposeObject3D(this.dog.rig.root);
+      this.dog = null;
     }
     this.structures = [];
     this.nodes = [];
@@ -860,6 +914,9 @@ export class Frosthole3DEngine {
     this.wolfHowlTimer = 8;
     this.dogBarkTimer = 10;
     this.stepSoundTimer = 0;
+    this.activeTask = null;
+    this.taskFxTimer = 0;
+    this.taskHammerAnim = 0;
     this.pHp = 100;
     this.pWarmth = 100;
     this.pSitting = true;
@@ -932,8 +989,9 @@ export class Frosthole3DEngine {
       this.fishingPhase = 'idle';
     }
 
-    // Spawn cozy camp family (opposite-gender spouse + young girl)
+    // Spawn cozy camp family (opposite-gender spouse + young girl) & loyal guard dog
     this.spawnFamily();
+    this.spawnDog();
 
     this.camper.root.position.set(this.px, 0, this.pz);
     this.lastCamTarget.set(0.2, 0.9, 0.6);
@@ -1079,6 +1137,32 @@ export class Frosthole3DEngine {
         waveTimer: entry.role === 'girl' ? 2.5 : 4.2,
       });
     }
+  }
+
+  private spawnDog(): void {
+    if (this.dog) {
+      this.scene.remove(this.dog.rig.root);
+      disposeObject3D(this.dog.rig.root);
+      this.dog = null;
+    }
+    const rig = createDogModel(this.textures);
+    const sx = this.px - 1.5;
+    const sz = this.pz + 1.3;
+    rig.root.position.set(sx, 0, sz);
+    this.scene.add(rig.root);
+    this.dog = {
+      rig,
+      x: sx,
+      z: sz,
+      facing: Math.atan2(this.px - sx, this.pz - sz),
+      walkPhase: 0,
+      attackCooldown: 0.2,
+      barkCooldown: 4.5,
+      lungeTimer: 0,
+      waitTimer: 1.5,
+      targetX: sx,
+      targetZ: sz,
+    };
   }
 
   /**
@@ -1291,8 +1375,17 @@ export class Frosthole3DEngine {
       return;
     }
 
-    // 3. Cast/pull fishing hole
-    const hole = this.findNearestStructure('ice_hole', 4.2);
+    // 2b. Resume an unfinished nearby structure if standing next to one
+    const unfinished = this.findNearestUnfinished(4.0);
+    if (unfinished) {
+      this.pSitting = false;
+      this.activeTask = { kind: 'build', targetId: unfinished.id };
+      this.emitHud(true);
+      return;
+    }
+
+    // 3. Cast/pull fishing hole (only completed holes)
+    const hole = this.findNearestBuiltStructure('ice_hole', 4.2);
     if (hole) {
       if (this.fishingActive && this.fishingHoleId === hole.id) {
         this.fishingActive = false;
@@ -1305,8 +1398,8 @@ export class Frosthole3DEngine {
       return;
     }
 
-    // 4. Stoke or sit by campfire
-    const fire = this.findNearestStructure('campfire', 3.4);
+    // 4. Stoke or sit by campfire (only completed campfires)
+    const fire = this.findNearestBuiltStructure('campfire', 3.4);
     if (fire) {
       if ((fire.fuel ?? 0) < 78 && this.inventory.wood > 0) {
         this.inventory.wood -= 1;
@@ -1332,6 +1425,202 @@ export class Frosthole3DEngine {
     // 6. Toggle cozy sit anywhere else
     this.pSitting = !this.pSitting;
     sound.playSitToggle(this.pSitting);
+    this.emitHud(true);
+  }
+
+  public triggerRemoveNearest(): void {
+    if (this.mode !== 'PLAYING') return;
+    sound.unlock();
+    const target = this.findNearestRemovable(3.8);
+    if (!target) {
+      sound.playDeny();
+      return;
+    }
+    this.pSitting = false;
+    this.fishingActive = false;
+    this.fishingHoleId = null;
+    this.fishingPhase = 'idle';
+    this.activeTask = { kind: 'remove', targetId: target.id };
+    this.ensureStructureTaskVisuals(target);
+    this.emitHud(true);
+  }
+
+  private isStructureBuilt(s: Structure3D): boolean {
+    return s.buildProgress === undefined || s.buildProgress >= 1;
+  }
+
+  private findNearestBuiltStructure(type: StructureType, maxDist: number): Structure3D | null {
+    let best: Structure3D | null = null;
+    let bestD = maxDist;
+    for (const s of this.structures) {
+      if (s.type !== type || !this.isStructureBuilt(s)) continue;
+      const d = dist2(this.px, this.pz, s.x, s.z);
+      if (d < bestD) {
+        bestD = d;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  private findNearestUnfinished(maxDist: number): Structure3D | null {
+    let best: Structure3D | null = null;
+    let bestD = maxDist;
+    for (const s of this.structures) {
+      if (s.type === 'tent' || this.isStructureBuilt(s)) continue;
+      const d = dist2(this.px, this.pz, s.x, s.z);
+      if (d < bestD) {
+        bestD = d;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  private findNearestRemovable(maxDist: number): Structure3D | null {
+    let best: Structure3D | null = null;
+    let bestD = maxDist;
+    for (const s of this.structures) {
+      if (s.type === 'tent') continue;
+      const d = dist2(this.px, this.pz, s.x, s.z);
+      if (d < bestD) {
+        bestD = d;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  private ensureStructureTaskVisuals(s: Structure3D): void {
+    if (!s.scaffoldGroup) {
+      const sg = new THREE.Group();
+      const stakeMat = new THREE.MeshStandardMaterial({
+        color: 0xd9a05b,
+        roughness: 0.85,
+      });
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0x73f2c9,
+        transparent: true,
+        opacity: 0.5,
+      });
+      const r = s.type === 'snow_wall' || s.type === 'ice_block' ? 0.92 : 0.72;
+      const ring = new THREE.Mesh(new THREE.RingGeometry(r - 0.06, r + 0.04, 20), ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = 0.05;
+      sg.add(ring);
+
+      for (let i = 0; i < 4; i++) {
+        const ang = (i / 4) * Math.PI * 2 + Math.PI / 4;
+        const stake = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 0.58, 5), stakeMat);
+        stake.position.set(Math.cos(ang) * r * 0.85, 0.29, Math.sin(ang) * r * 0.85);
+        sg.add(stake);
+      }
+      sg.position.set(s.x, 0, s.z);
+      this.scene.add(sg);
+      s.scaffoldGroup = sg;
+    }
+
+    if (!s.progressBg || !s.progressFill) {
+      const bg = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.15, 0.14),
+        new THREE.MeshBasicMaterial({ color: 0x091620, transparent: true, opacity: 0.86, depthTest: false })
+      );
+      const fill = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.06, 0.085),
+        new THREE.MeshBasicMaterial({ color: 0x62f0c2, depthTest: false })
+      );
+      bg.renderOrder = 20;
+      fill.renderOrder = 21;
+      const yPos = s.type === 'ice_hole' ? 0.95 : 1.75;
+      bg.position.set(s.x, yPos, s.z);
+      fill.position.set(s.x, yPos, s.z);
+      this.scene.add(bg);
+      this.scene.add(fill);
+      s.progressBg = bg;
+      s.progressFill = fill;
+    }
+  }
+
+  private clearStructureTaskVisuals(s: Structure3D): void {
+    if (s.scaffoldGroup) {
+      this.scene.remove(s.scaffoldGroup);
+      disposeObject3D(s.scaffoldGroup);
+      s.scaffoldGroup = undefined;
+    }
+    if (s.progressBg) {
+      this.scene.remove(s.progressBg);
+      s.progressBg.geometry.dispose();
+      (s.progressBg.material as THREE.Material).dispose();
+      s.progressBg = undefined;
+    }
+    if (s.progressFill) {
+      this.scene.remove(s.progressFill);
+      s.progressFill.geometry.dispose();
+      (s.progressFill.material as THREE.Material).dispose();
+      s.progressFill = undefined;
+    }
+  }
+
+  private spawnRemovalDebris(s: Structure3D): void {
+    const color =
+      s.type === 'snow_wall'
+        ? 0xe8f4fc
+        : s.type === 'ice_block' || s.type === 'ice_hole'
+          ? 0x8be2ff
+          : 0x8c5a32;
+    for (let i = 0; i < 6; i++) {
+      if (this.debris.length > 72) break;
+      const mesh = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(0.16 + Math.random() * 0.1, 0),
+        new THREE.MeshStandardMaterial({ color, roughness: s.type === 'ice_block' ? 0.25 : 0.85 })
+      );
+      mesh.position.set(s.x + (Math.random() - 0.5) * 0.6, 0.35 + Math.random() * 0.6, s.z + (Math.random() - 0.5) * 0.6);
+      this.scene.add(mesh);
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 2.0 + Math.random() * 2.5;
+      this.debris.push({
+        mesh,
+        vx: Math.cos(ang) * spd,
+        vy: 3.4 + Math.random() * 2.6,
+        vz: Math.sin(ang) * spd,
+        rx: (Math.random() - 0.5) * 12,
+        ry: (Math.random() - 0.5) * 12,
+        rz: (Math.random() - 0.5) * 12,
+        gravity: 13,
+        groundY: 0.14,
+        life: 0,
+        maxLife: 1.0 + Math.random() * 0.45,
+        startScale: 1,
+      });
+    }
+  }
+
+  private finishRemoveStructure(s: Structure3D): void {
+    // Refund part of the materials when dismantling
+    if (s.type === 'snow_wall') {
+      this.inventory.snow += 2;
+      sound.playBuildSnow();
+    } else if (s.type === 'ice_block') {
+      this.inventory.ice += s.hp > s.maxHp * 0.6 ? 2 : 1;
+      sound.playBuildIce();
+    } else if (s.type === 'campfire') {
+      this.inventory.wood += 2;
+      sound.playGather('wood');
+    } else if (s.type === 'ice_hole') {
+      this.inventory.ice += 1;
+      sound.playBuildIce();
+    }
+    if (this.fishingHoleId === s.id) {
+      this.fishingActive = false;
+      this.fishingHoleId = null;
+      this.fishingPhase = 'idle';
+    }
+    this.spawnRemovalDebris(s);
+    this.clearStructureTaskVisuals(s);
+    this.scene.remove(s.group);
+    disposeObject3D(s.group);
+    this.structures = this.structures.filter((st) => st.id !== s.id);
+    this.shakeTimer = 0.09;
     this.emitHud(true);
   }
 
@@ -1372,23 +1661,22 @@ export class Frosthole3DEngine {
       tool === 'snow_wall' || tool === 'ice_block'
         ? this.buildRotationStep * (Math.PI / 4)
         : undefined;
-    this.addStructure(tool, gx, gz, x, z, r.hp, undefined, rotY);
-    this.stats.blocksBuilt += 1;
+    const s = this.addStructure(tool, gx, gz, x, z, r.hp, undefined, rotY);
+    s.buildProgress = 0.08;
+    s.buildDuration =
+      tool === 'ice_block' ? 2.1 : tool === 'snow_wall' ? 1.8 : tool === 'ice_hole' ? 1.7 : 1.6;
+    s.placePop = 0;
+    s.group.scale.set(0.92, 0.14, 0.92);
+    this.ensureStructureTaskVisuals(s);
+    this.pSitting = false;
+    this.fishingActive = false;
+    this.fishingHoleId = null;
+    this.fishingPhase = 'idle';
+    // Camper walks up and actively constructs the obstacle like real life!
+    this.activeTask = { kind: 'build', targetId: s.id };
     this.pFacing = Math.atan2(x - this.px, z - this.pz);
-    if (tool === 'snow_wall') {
-      sound.playBuildSnow();
-      this.spawnBurst(x, 0.7, z, 0xe8f4fc, 10, 2.6);
-    } else if (tool === 'ice_block') {
-      sound.playBuildIce();
-      this.spawnBurst(x, 0.7, z, 0x9ce3ff, 10, 2.8);
-    } else if (tool === 'campfire') {
-      sound.playIgnite();
-      this.spawnBurst(x, 0.5, z, 0xffb347, 12, 2.8);
-    } else {
-      sound.playBuildIce();
-      this.spawnBurst(x, 0.15, z, 0xa8f0ff, 12, 2.6);
-    }
-    // Automatically deselect the building tool after placing on land
+    this.spawnBurst(x, 0.25, z, tool === 'campfire' ? 0xd9a05b : 0xdbf4ff, 6, 1.8);
+    // Automatically deselect the building tool after starting construction
     this.selectedTool = 'act';
     this.emitHud(true);
   }
@@ -1616,20 +1904,6 @@ export class Frosthole3DEngine {
     }
   }
 
-  private findNearestStructure(type: StructureType, maxDist: number): Structure3D | null {
-    let best: Structure3D | null = null;
-    let bestD = maxDist;
-    for (const s of this.structures) {
-      if (s.type !== type) continue;
-      const d = dist2(this.px, this.pz, s.x, s.z);
-      if (d < bestD) {
-        bestD = d;
-        best = s;
-      }
-    }
-    return best;
-  }
-
   private spawnSnowman(isNight: boolean, forceVariant?: SnowmanVariant): void {
     const a = Math.random() * Math.PI * 2;
     const r = this.lakeRadius - 0.9;
@@ -1749,7 +2023,10 @@ export class Frosthole3DEngine {
     if (this.findNearestSnowmanInReach(MELEE_RANGE + 0.15)) {
       return { label: 'Hit', key: 'hit', prompt: 'Snowman nearby — tap Hit!', promptKey: 'hit' };
     }
-    if (this.findNearestStructure('ice_hole', 4.2)) {
+    if (this.findNearestUnfinished(4.0)) {
+      return { label: 'Build', key: 'build', prompt: null, promptKey: null };
+    }
+    if (this.findNearestBuiltStructure('ice_hole', 4.2)) {
       return {
         label: this.fishingActive ? 'Pull' : 'Fish',
         key: this.fishingActive ? 'pull' : 'fish',
@@ -1757,7 +2034,7 @@ export class Frosthole3DEngine {
         promptKey: this.fishingActive ? 'waitingBite' : 'iceHoleNearby',
       };
     }
-    const fire = this.findNearestStructure('campfire', 3.4);
+    const fire = this.findNearestBuiltStructure('campfire', 3.4);
     if (fire) {
       if ((fire.fuel ?? 0) < 78 && this.inventory.wood > 0) {
         return { label: 'Stoke', key: 'stoke', prompt: 'Stoke fire (1 Wood)', promptKey: 'stoke' };
@@ -1871,6 +2148,8 @@ export class Frosthole3DEngine {
       torchFuel: Math.round(this.torchFuel),
       phaseTimeLeft: this.getPhaseTimeLeft(),
       snowmanPointers: this.computeSnowmanPointers(),
+      nearRemovable: this.mode === 'PLAYING' && this.findNearestRemovable(3.8) !== null,
+      isConstructing: this.activeTask !== null,
     });
   }
 
@@ -2035,15 +2314,8 @@ export class Frosthole3DEngine {
         }
       }
 
-      // Loyal camp dog barks to warn when a snowman closes in during dusk/night
-      if ((phase === 'NIGHT' || phase === 'DUSK') && this.snowmen.length > 0) {
-        this.dogBarkTimer -= dt;
-        const threatNear = this.snowmen.some((s) => s.melting <= 0 && dist2(this.px, this.pz, s.x, s.z) < 11.5);
-        if (threatNear && this.dogBarkTimer <= 0) {
-          this.dogBarkTimer = 15 + Math.random() * 8;
-          sound.playDogBark(0.82);
-        }
-      } else if (phase === 'DAY' && this.day >= 1) {
+      // Calm distant bark during daytime while guarding camp (threat barks are handled directly by updateDog)
+      if (phase === 'DAY' && this.day >= 1) {
         this.dogBarkTimer -= dt;
         if (this.dogBarkTimer <= 0) {
           this.dogBarkTimer = 28 + Math.random() * 14;
@@ -2058,9 +2330,11 @@ export class Frosthole3DEngine {
       sound.updateAmbience(dt, 0.2, 0.35, false);
     }
 
-    // Update camper visual pose, family characters, & fishing rod line
+    // Update camper visual pose, family characters, loyal guard dog, & fishing rod line
+    const activePhase = this.mode === 'TITLE_MENU' ? 'DAY' : this.getPhase();
     this.updateCamperRig(dt);
-    this.updateFamily(dt, this.mode === 'TITLE_MENU' ? 'DAY' : this.getPhase());
+    this.updateFamily(dt, activePhase);
+    this.updateDog(dt, activePhase);
     this.updateBuildGhost();
 
     // Smooth camera target follows player so orbiting always rotates cleanly around your character!
@@ -2113,31 +2387,81 @@ export class Frosthole3DEngine {
 
   private updateStructures(dt: number): void {
     for (const s of this.structures) {
-      if (s.placePop > 0) {
+      const built = this.isStructureBuilt(s);
+      const removing = (s.removeProgress ?? 0) > 0;
+
+      if (!built && !removing) {
+        const bp = clamp(s.buildProgress ?? 0, 0.05, 1);
+        if (s.type === 'ice_hole') {
+          const r = 0.25 + bp * 0.75;
+          s.group.scale.set(r, 1, r);
+        } else {
+          s.group.scale.set(0.88 + bp * 0.12, 0.14 + bp * 0.86, 0.88 + bp * 0.12);
+        }
+        if (s.progressBg && s.progressFill) {
+          s.progressBg.visible = true;
+          s.progressFill.visible = true;
+          s.progressFill.scale.x = Math.max(0.03, bp);
+          (s.progressFill.material as THREE.MeshBasicMaterial).color.setHex(0x62f0c2);
+          s.progressBg.quaternion.copy(this.camera.quaternion);
+          s.progressFill.quaternion.copy(this.camera.quaternion);
+        }
+        if (s.scaffoldGroup) {
+          const ring = s.scaffoldGroup.children[0] as THREE.Mesh | undefined;
+          if (ring) {
+            (ring.material as THREE.MeshBasicMaterial).color.setHex(0x62f0c2);
+            (ring.material as THREE.MeshBasicMaterial).opacity = 0.38 + Math.sin(this.elapsed * 6) * 0.15;
+          }
+        }
+      } else if (removing) {
+        const rp = clamp(s.removeProgress ?? 0, 0, 1);
+        const shake = Math.sin(this.elapsed * 48) * 0.06;
+        const shrink = Math.max(0.28, 1 - rp * 0.65);
+        s.group.scale.set(shrink, shrink, shrink);
+        s.group.position.set(s.x + shake, 0, s.z);
+        if (s.progressBg && s.progressFill) {
+          s.progressBg.visible = true;
+          s.progressFill.visible = true;
+          s.progressFill.scale.x = Math.max(0.03, 1 - rp);
+          (s.progressFill.material as THREE.MeshBasicMaterial).color.setHex(0xff7369);
+          s.progressBg.quaternion.copy(this.camera.quaternion);
+          s.progressFill.quaternion.copy(this.camera.quaternion);
+        }
+        if (s.scaffoldGroup) {
+          const ring = s.scaffoldGroup.children[0] as THREE.Mesh | undefined;
+          if (ring) {
+            (ring.material as THREE.MeshBasicMaterial).color.setHex(0xff7369);
+            (ring.material as THREE.MeshBasicMaterial).opacity = 0.55;
+          }
+        }
+      } else if (s.placePop > 0) {
         s.placePop = Math.max(0, s.placePop - dt * 3.5);
         const pop = 1 + Math.sin(s.placePop * Math.PI) * 0.16;
         s.group.scale.set(pop, 1 / pop, pop);
+        s.group.position.set(s.x, 0, s.z);
       } else {
         s.group.scale.set(1, 1, 1);
+        s.group.position.set(s.x, 0, s.z);
       }
 
       if (s.campfire) {
-        const fuel = s.fuel ?? 0;
-        if (this.mode === 'PLAYING' && fuel > 0) {
+        const activeFire = built && !removing;
+        const fuel = activeFire ? (s.fuel ?? 0) : 0;
+        if (this.mode === 'PLAYING' && activeFire && fuel > 0) {
           s.fuel = Math.max(0, fuel - dt * 1.1);
         }
-        const fRatio = clamp((s.fuel ?? 0) / 100, 0, 1);
+        const fRatio = activeFire ? clamp((s.fuel ?? 0) / 100, 0, 1) : 0;
         const flick = 0.88 + Math.sin(this.elapsed * 13 + s.id) * 0.16;
         s.campfire.light.distance = 16.5;
         s.campfire.light.intensity = fRatio * 30 * flick;
-        s.campfire.emberMat.emissiveIntensity = 0.25 + fRatio * 1.9;
+        s.campfire.emberMat.emissiveIntensity = activeFire ? 0.25 + fRatio * 1.9 : 0.04;
         s.campfire.flames.forEach((cone, idx) => {
           cone.visible = fRatio > 0.02;
           const sc = (0.4 + fRatio * 0.75) * (0.88 + Math.sin(this.elapsed * (11 + idx * 3) + s.id) * 0.16);
           cone.scale.set(0.9 + fRatio * 0.25, sc, 0.9 + fRatio * 0.25);
         });
         // Subtle fuel bar when fuel drops below 92%
-        const showFuel = this.mode === 'PLAYING' && fRatio < 0.92;
+        const showFuel = activeFire && this.mode === 'PLAYING' && fRatio < 0.92;
         s.campfire.fuelBarBg.visible = showFuel;
         s.campfire.fuelBarFill.visible = showFuel;
         if (showFuel) {
@@ -2164,7 +2488,7 @@ export class Frosthole3DEngine {
   private getFireRatio(): number {
     let best = 0;
     for (const s of this.structures) {
-      if (s.type === 'campfire' && (s.fuel ?? 0) > 0) {
+      if (s.type === 'campfire' && this.isStructureBuilt(s) && (s.fuel ?? 0) > 0) {
         const d = dist2(this.px, this.pz, s.x, s.z);
         if (d < 6.4) best = Math.max(best, (1 - d / 6.4) * (0.5 + 0.5 * ((s.fuel ?? 0) / 100)));
       } else if (s.type === 'tent') {
@@ -2178,6 +2502,7 @@ export class Frosthole3DEngine {
   private collidesSolid(x: number, z: number, radius: number): boolean {
     for (const s of this.structures) {
       if (s.type === 'ice_hole' || s.type === 'campfire') continue;
+      if ((s.buildProgress ?? 1) < 0.35) continue;
       const r = s.type === 'tent' ? 1.85 : 1.05;
       if (dist2(x, z, s.x, s.z) < r + radius) return true;
     }
@@ -2197,8 +2522,19 @@ export class Frosthole3DEngine {
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) inputY += 1;
 
     const mag = Math.hypot(inputX, inputY);
+    this.taskHammerAnim = Math.max(0, this.taskHammerAnim - dt);
     if (mag > 0.08) {
       if (this.pSitting) this.pSitting = false;
+      // Moving manually pauses any ongoing build/remove task so players can dodge danger immediately
+      if (this.activeTask) {
+        const prevTarget = this.structures.find((st) => st.id === this.activeTask?.targetId);
+        if (prevTarget && this.activeTask.kind === 'remove') {
+          prevTarget.removeProgress = undefined;
+          prevTarget.group.position.set(prevTarget.x, 0, prevTarget.z);
+          this.clearStructureTaskVisuals(prevTarget);
+        }
+        this.activeTask = null;
+      }
       const nx = inputX / Math.max(1, mag);
       const ny = inputY / Math.max(1, mag);
 
@@ -2239,6 +2575,84 @@ export class Frosthole3DEngine {
         this.stepSoundTimer = 0.31;
         sound.playSnowStep(0.36);
       }
+    } else if (this.activeTask) {
+      const target = this.structures.find((st) => st.id === this.activeTask?.targetId);
+      if (!target || target.type === 'tent') {
+        this.activeTask = null;
+        this.pWalkPhase = 0;
+      } else {
+        const dx = target.x - this.px;
+        const dz = target.z - this.pz;
+        const d = Math.hypot(dx, dz) || 1;
+        const desiredDist = target.type === 'ice_hole' || target.type === 'campfire' ? 1.55 : 1.72;
+        if (d > desiredDist + 0.32) {
+          // Auto-walk up to the obstacle to build or dismantle it
+          const speed = 4.9;
+          const vx = (dx / d) * speed;
+          const vz = (dz / d) * speed;
+          const candX = this.px + vx * dt;
+          const candZ = this.pz + vz * dt;
+          if (!this.collidesSolid(candX, this.pz, 0.44)) this.px = candX;
+          if (!this.collidesSolid(this.px, candZ, 0.44)) this.pz = candZ;
+          this.pFacing = Math.atan2(dx, dz);
+          this.pWalkPhase += dt * 10;
+          this.stepSoundTimer -= dt;
+          if (this.stepSoundTimer <= 0) {
+            this.stepSoundTimer = 0.31;
+            sound.playSnowStep(0.3);
+          }
+        } else {
+          // Actively hammer / construct / dismantle!
+          this.pWalkPhase = 0;
+          this.pFacing = Math.atan2(dx, dz);
+          this.taskHammerAnim = 0.16;
+          this.taskFxTimer -= dt;
+
+          if (this.activeTask.kind === 'build') {
+            const dur = target.buildDuration ?? 1.8;
+            target.buildProgress = Math.min(1, (target.buildProgress ?? 0) + dt / dur);
+            if (this.taskFxTimer <= 0) {
+              this.taskFxTimer = 0.38;
+              const col = target.type === 'campfire' ? 0xd9a05b : target.type === 'snow_wall' ? 0xeef7fc : 0x9ce3ff;
+              this.spawnBurst(target.x, 0.55, target.z, col, 5, 2.2);
+              if (target.type === 'snow_wall') sound.playBuildSnow();
+              else if (target.type === 'campfire') sound.playGather('wood');
+              else sound.playBuildIce();
+            }
+            if (target.buildProgress >= 1) {
+              target.buildProgress = undefined;
+              target.placePop = 1;
+              this.clearStructureTaskVisuals(target);
+              this.stats.blocksBuilt += 1;
+              if (target.type === 'campfire') {
+                sound.playIgnite();
+                this.spawnBurst(target.x, 0.65, target.z, 0xffb347, 14, 3.0);
+              } else if (target.type === 'snow_wall') {
+                sound.playBuildSnow();
+                this.spawnBurst(target.x, 0.8, target.z, 0xe8f4fc, 12, 2.8);
+              } else {
+                sound.playBuildIce();
+                this.spawnBurst(target.x, 0.65, target.z, 0x9ce3ff, 12, 2.8);
+              }
+              this.activeTask = null;
+              this.emitHud(true);
+            }
+          } else {
+            // Dismantle / remove obstacle
+            target.removeProgress = Math.min(1, (target.removeProgress ?? 0) + dt / 1.1);
+            if (this.taskFxTimer <= 0) {
+              this.taskFxTimer = 0.28;
+              const col = target.type === 'campfire' ? 0xb88154 : target.type === 'snow_wall' ? 0xe8f4fc : 0x9ce3ff;
+              this.spawnBurst(target.x, 0.6, target.z, col, 6, 2.5);
+              sound.playWallHit();
+            }
+            if (target.removeProgress >= 1) {
+              this.activeTask = null;
+              this.finishRemoveStructure(target);
+            }
+          }
+        }
+      }
     } else {
       this.pWalkPhase = 0;
       this.stepSoundTimer = 0.08;
@@ -2262,7 +2676,10 @@ export class Frosthole3DEngine {
     const fireRatio = this.getFireRatio();
     this.pNearFire = fireRatio > 0.16;
     const nearbyWalls = this.structures.filter(
-      (s) => (s.type === 'snow_wall' || s.type === 'ice_block' || s.type === 'tent') && dist2(this.px, this.pz, s.x, s.z) < 5.5
+      (s) =>
+        (s.type === 'snow_wall' || s.type === 'ice_block' || s.type === 'tent') &&
+        this.isStructureBuilt(s) &&
+        dist2(this.px, this.pz, s.x, s.z) < 5.5
     ).length;
     this.pSheltered = nearbyWalls >= 2;
 
@@ -2346,6 +2763,15 @@ export class Frosthole3DEngine {
       r.rightLeg.rotation.x = -1.1;
       r.leftArm.rotation.x = this.torchLit ? -0.95 : -0.35;
       r.rightArm.rotation.x = this.fishingActive ? -0.45 : -0.3;
+    } else if (this.taskHammerAnim > 0) {
+      // Realistic hammering/building crouch animation
+      const beat = Math.sin(this.elapsed * 18);
+      r.body.position.y = -0.1 + Math.abs(beat) * 0.04;
+      r.body.rotation.x = 0.26 + beat * 0.07;
+      r.leftLeg.rotation.x = -0.32;
+      r.rightLeg.rotation.x = 0.28;
+      r.leftArm.rotation.x = -0.85 - beat * 0.25;
+      r.rightArm.rotation.x = -1.45 + beat * 0.95;
     } else {
       const stride = Math.sin(this.pWalkPhase) * 0.65;
       r.body.position.y = Math.abs(Math.sin(this.pWalkPhase)) * 0.05;
@@ -2543,6 +2969,201 @@ export class Frosthole3DEngine {
     }
   }
 
+  private updateDog(dt: number, phase: DayPhase): void {
+    const dog = this.dog;
+    if (!dog) return;
+
+    dog.attackCooldown = Math.max(0, dog.attackCooldown - dt);
+    dog.barkCooldown = Math.max(0, dog.barkCooldown - dt);
+    dog.lungeTimer = Math.max(0, dog.lungeTimer - dt);
+
+    const isPlaying = this.mode === 'PLAYING' && !this.tourPaused;
+    const fire = this.structures.find((s) => s.type === 'campfire' && this.isStructureBuilt(s) && (s.fuel ?? 0) > 0);
+    const tent = this.structures.find((s) => s.type === 'tent');
+
+    // Find closest living snowman threatening camp or player
+    let targetSm: Snowman3D | null = null;
+    if (isPlaying) {
+      let bestDist = Infinity;
+      for (const sm of this.snowmen) {
+        if (sm.melting > 0) continue;
+        const dPlayer = dist2(this.px, this.pz, sm.x, sm.z);
+        const dTent = tent ? dist2(tent.x, tent.z, sm.x, sm.z) : dPlayer;
+        const dDog = dist2(dog.x, dog.z, sm.x, sm.z);
+        const threatScore = Math.min(dPlayer, dTent) * 0.75 + dDog * 0.25;
+        if (threatScore < 20 && threatScore < bestDist) {
+          bestDist = threatScore;
+          targetSm = sm;
+        }
+      }
+    }
+
+    let moving = false;
+    let speedMult = 1;
+    let alertMode = false;
+
+    if (targetSm) {
+      alertMode = true;
+      const dx = targetSm.x - dog.x;
+      const dz = targetSm.z - dog.z;
+      const d = Math.hypot(dx, dz) || 1;
+      const desiredFacing = Math.atan2(dx, dz);
+      let diff = desiredFacing - dog.facing;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      dog.facing += diff * Math.min(1, dt * 12);
+
+      // Alert bark when charging a snowman
+      if (d < 13 && dog.barkCooldown <= 0) {
+        dog.barkCooldown = 5.5 + Math.random() * 3.5;
+        sound.playDogBark(0.84);
+      }
+
+      const biteRange = targetSm.variant === 'boss' ? 1.85 : targetSm.variant === 'brute' ? 1.55 : 1.38;
+      if (d > biteRange) {
+        const chaseSpeed = 5.8;
+        const stepX = (dx / d) * Math.min(d - biteRange * 0.5, chaseSpeed * dt);
+        const stepZ = (dz / d) * Math.min(d - biteRange * 0.5, chaseSpeed * dt);
+        if (!this.collidesSolid(dog.x + stepX, dog.z, 0.34)) dog.x += stepX;
+        if (!this.collidesSolid(dog.x, dog.z + stepZ, 0.34)) dog.z += stepZ;
+        dog.walkPhase += dt * 16;
+        moving = true;
+        speedMult = 1.4;
+      } else if (dog.attackCooldown <= 0) {
+        // Loyal dog bites snowman with knockback & frost burst!
+        dog.attackCooldown = 1.05;
+        dog.lungeTimer = 0.24;
+        targetSm.hp -= 18;
+        targetSm.hitFlash = 0.9;
+        targetSm.knockVx = (dx / d) * 6.0;
+        targetSm.knockVz = (dz / d) * 6.0;
+        this.spawnBurst(targetSm.x, 0.85, targetSm.z, 0xe8f6ff, 9, 3.0);
+        if (dog.barkCooldown <= 0.4) {
+          dog.barkCooldown = 4.2;
+          sound.playDogBark(0.75);
+        } else {
+          sound.playHitSnowman();
+        }
+        if (targetSm.hp <= 0) {
+          this.destroySnowman(targetSm, dx / d, dz / d, true);
+          this.stats.snowmenMelted += 1;
+          this.inventory.snow += 2;
+          if (Math.random() < 0.5) this.inventory.ice += 1;
+          sound.playSnowmanMelt();
+          this.emitHud(true);
+        }
+      }
+    } else {
+      // Loyal follow near player or cozy patrol around campfire
+      const dPlayer = dist2(dog.x, dog.z, this.px, this.pz);
+      if (dPlayer > 4.4) {
+        const dx = this.px - dog.x;
+        const dz = this.pz - dog.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const followSpeed = dPlayer > 8.5 ? 5.2 : 3.8;
+        const stepX = (dx / d) * Math.min(d - 2.3, followSpeed * dt);
+        const stepZ = (dz / d) * Math.min(d - 2.3, followSpeed * dt);
+        if (!this.collidesSolid(dog.x + stepX, dog.z, 0.34)) dog.x += stepX;
+        if (!this.collidesSolid(dog.x, dog.z + stepZ, 0.34)) dog.z += stepZ;
+        const desiredFacing = Math.atan2(dx, dz);
+        let diff = desiredFacing - dog.facing;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        dog.facing += diff * Math.min(1, dt * 8);
+        dog.walkPhase += dt * (followSpeed > 4.5 ? 14 : 10.5);
+        moving = true;
+      } else {
+        const dTarget = dist2(dog.x, dog.z, dog.targetX, dog.targetZ);
+        if (dTarget > 0.35) {
+          const dx = dog.targetX - dog.x;
+          const dz = dog.targetZ - dog.z;
+          const d = Math.hypot(dx, dz) || 1;
+          const stepX = (dx / d) * Math.min(d, 2.3 * dt);
+          const stepZ = (dz / d) * Math.min(d, 2.3 * dt);
+          if (!this.collidesSolid(dog.x + stepX, dog.z + stepZ, 0.34)) {
+            dog.x += stepX;
+            dog.z += stepZ;
+            const desiredFacing = Math.atan2(dx, dz);
+            let diff = desiredFacing - dog.facing;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            dog.facing += diff * Math.min(1, dt * 6);
+            dog.walkPhase += dt * 8.5;
+            moving = true;
+          } else {
+            dog.targetX = dog.x;
+            dog.targetZ = dog.z;
+            dog.waitTimer = 1.6;
+          }
+        } else {
+          dog.waitTimer -= dt;
+          if (dog.waitTimer <= 0) {
+            const anchorX = Math.random() < 0.5 && fire ? fire.x : this.px;
+            const anchorZ = Math.random() < 0.5 && fire ? fire.z : this.pz;
+            const a = Math.random() * Math.PI * 2;
+            const r = 1.8 + Math.random() * 2.1;
+            const cx = anchorX + Math.cos(a) * r;
+            const cz = anchorZ + Math.sin(a) * r;
+            if (Math.hypot(cx, cz) < this.lakeRadius - 1.8 && !this.collidesSolid(cx, cz, 0.45)) {
+              dog.targetX = cx;
+              dog.targetZ = cz;
+            }
+            dog.waitTimer = (phase === 'NIGHT' ? 1.5 : 2.8) + Math.random() * 2.4;
+          } else {
+            const desiredFacing = Math.atan2(this.px - dog.x, this.pz - dog.z);
+            let diff = desiredFacing - dog.facing;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            dog.facing += diff * Math.min(1, dt * 2.5);
+          }
+        }
+      }
+    }
+
+    // Clamp inside frozen lake boundary
+    const rad = Math.hypot(dog.x, dog.z);
+    if (rad > this.lakeRadius - 1.1) {
+      const k = (this.lakeRadius - 1.1) / rad;
+      dog.x *= k;
+      dog.z *= k;
+    }
+
+    const lungeBoost = dog.lungeTimer > 0 ? Math.sin((dog.lungeTimer / 0.24) * Math.PI) * 0.24 : 0;
+    dog.rig.root.position.set(dog.x, lungeBoost, dog.z);
+    dog.rig.root.rotation.y = dog.facing;
+
+    if (moving) {
+      const stride = Math.sin(dog.walkPhase) * 0.68;
+      dog.rig.body.position.y = 0.48 + Math.abs(Math.sin(dog.walkPhase)) * 0.055;
+      dog.rig.body.rotation.x = alertMode ? 0.08 : 0.02;
+      dog.rig.frontLeftLeg.rotation.x = stride;
+      dog.rig.frontRightLeg.rotation.x = -stride;
+      dog.rig.backLeftLeg.rotation.x = -stride * 0.92;
+      dog.rig.backRightLeg.rotation.x = stride * 0.92;
+    } else if (dog.lungeTimer > 0) {
+      dog.rig.body.rotation.x = -0.22;
+      dog.rig.frontLeftLeg.rotation.x = -0.85;
+      dog.rig.frontRightLeg.rotation.x = -0.85;
+      dog.rig.backLeftLeg.rotation.x = 0.5;
+      dog.rig.backRightLeg.rotation.x = 0.5;
+    } else {
+      dog.rig.body.position.y = 0.48 + Math.sin(this.elapsed * 3.1) * 0.015;
+      dog.rig.body.rotation.x *= 0.85;
+      dog.rig.frontLeftLeg.rotation.x *= 0.82;
+      dog.rig.frontRightLeg.rotation.x *= 0.82;
+      dog.rig.backLeftLeg.rotation.x *= 0.82;
+      dog.rig.backRightLeg.rotation.x *= 0.82;
+    }
+
+    // Happy fast wagging tail & subtle glowing amber eyes at night
+    dog.rig.tail.rotation.y = Math.sin(this.elapsed * (alertMode ? 18 : 10) * speedMult) * 0.48;
+    dog.rig.head.rotation.x = alertMode ? 0.14 : Math.sin(this.elapsed * 1.9) * 0.04;
+    const nightGlow = this.getDarknessFactor();
+    for (const em of dog.rig.eyeMats) {
+      em.emissiveIntensity = 0.25 + nightGlow * 1.5;
+    }
+  }
+
   private updateFishing(dt: number): void {
     if (!this.fishingActive || this.fishingHoleId === null) return;
     if (this.fishingPhase === 'waiting') {
@@ -2574,7 +3195,7 @@ export class Frosthole3DEngine {
       }
     }
 
-    const fire = this.structures.find((s) => s.type === 'campfire' && (s.fuel ?? 0) > 0);
+    const fire = this.structures.find((s) => s.type === 'campfire' && this.isStructureBuilt(s) && (s.fuel ?? 0) > 0);
     const tent = this.structures.find((s) => s.type === 'tent');
 
     for (let i = this.snowmen.length - 1; i >= 0; i--) {
@@ -2624,7 +3245,10 @@ export class Frosthole3DEngine {
       const nextZ = sm.z + (dz / d) * sm.speed * dt;
 
       const blocker = this.structures.find(
-        (s) => (s.type === 'snow_wall' || s.type === 'ice_block' || s.type === 'tent') && dist2(nextX, nextZ, s.x, s.z) < (s.type === 'tent' ? 2.15 : 1.38)
+        (s) =>
+          (s.type === 'snow_wall' || s.type === 'ice_block' || s.type === 'tent') &&
+          (s.type === 'tent' || (s.buildProgress ?? 1) >= 0.35) &&
+          dist2(nextX, nextZ, s.x, s.z) < (s.type === 'tent' ? 2.15 : 1.38)
       );
       if (blocker) {
         if (sm.attackCooldown <= 0) {
@@ -2638,7 +3262,10 @@ export class Frosthole3DEngine {
               this.triggerGameOver('The snowmen collapsed your camp tent.', 'tent');
               return;
             }
+            this.clearStructureTaskVisuals(blocker);
+            if (this.activeTask?.targetId === blocker.id) this.activeTask = null;
             this.scene.remove(blocker.group);
+            disposeObject3D(blocker.group);
             this.structures = this.structures.filter((s) => s.id !== blocker.id);
             this.shakeTimer = 0.16;
           }
@@ -2822,9 +3449,9 @@ export class Frosthole3DEngine {
       y -= speed * (0.8 + wind * 0.4) * dt;
       x += Math.sin(this.elapsed * 0.8 + sway) * 0.65 * dt - wind * 0.4 * dt;
       if (y < 0) {
-        y = 17 + Math.random() * 2;
-        x = this.px + (Math.random() - 0.5) * 40;
-        z = this.pz + (Math.random() - 0.5) * 40;
+        y = 18 + Math.random() * 2;
+        x = this.px + (Math.random() - 0.5) * 56;
+        z = this.pz + (Math.random() - 0.5) * 56;
       }
       this.snowPositions[i * 3] = x;
       this.snowPositions[i * 3 + 1] = y;
@@ -2929,6 +3556,7 @@ export class Frosthole3DEngine {
     else if (e.code === 'Digit6' || e.code === 'KeyQ') this.eatFish();
     else if (e.code === 'KeyC') this.toggleSit();
     else if (e.code === 'KeyF') this.toggleTorch();
+    else if (e.code === 'KeyX') this.triggerRemoveNearest();
     else if (e.code === 'KeyR' && (this.selectedTool === 'snow_wall' || this.selectedTool === 'ice_block')) this.rotateBuild();
     else if (e.code === 'Space' || e.code === 'KeyE') this.triggerPrimaryAction();
   };
@@ -2960,11 +3588,68 @@ export class Frosthole3DEngine {
     this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    for (const s of this.structures) {
+      this.clearStructureTaskVisuals(s);
+      this.scene.remove(s.group);
+      disposeObject3D(s.group);
+    }
+    for (const n of this.nodes) {
+      this.scene.remove(n.group);
+      disposeObject3D(n.group);
+    }
+    for (const sm of this.snowmen) {
+      this.scene.remove(sm.rig.root);
+      disposeObject3D(sm.rig.root);
+    }
+    for (const fd of this.fishDrops) {
+      this.scene.remove(fd.mesh);
+      disposeObject3D(fd.mesh);
+    }
+    for (const pt of this.particles) {
+      this.scene.remove(pt.mesh);
+      (pt.mesh.material as THREE.Material).dispose();
+    }
+    for (const db of this.debris) {
+      this.scene.remove(db.mesh);
+      db.mesh.geometry.dispose();
+      (db.mesh.material as THREE.Material).dispose();
+    }
     for (const fm of this.family) {
       this.scene.remove(fm.rig.root);
       disposeObject3D(fm.rig.root);
     }
+    if (this.dog) {
+      this.scene.remove(this.dog.rig.root);
+      disposeObject3D(this.dog.rig.root);
+      this.dog = null;
+    }
+    this.structures = [];
+    this.nodes = [];
+    this.snowmen = [];
+    this.fishDrops = [];
+    this.particles = [];
+    this.debris = [];
     this.family = [];
+    disposeObject3D(this.envGroup);
+    disposeObject3D(this.camper.root);
+    disposeObject3D(this.ghostGroup);
+    disposeObject3D(this.bobberGroup);
+    this.fishingLine.geometry.dispose();
+    (this.fishingLine.material as THREE.Material).dispose();
+    this.rippleMesh.geometry.dispose();
+    (this.rippleMesh.material as THREE.Material).dispose();
+    this.biteMarker.geometry.dispose();
+    (this.biteMarker.material as THREE.Material).dispose();
+    this.snowPoints.geometry.dispose();
+    (this.snowPoints.material as THREE.Material).dispose();
+    for (const m of this.auroraMeshes) {
+      m.geometry.dispose();
+      (m.material as THREE.Material).dispose();
+    }
+    this.auroraMeshes = [];
+    this.iceMat.dispose();
+    this.snowMat.dispose();
+    this.rockMat.dispose();
     this.controls.dispose();
     this.textures.dispose();
     this.sharedParticleGeo.dispose();

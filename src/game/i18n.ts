@@ -15,7 +15,9 @@ export type ActionKey =
   | 'warm'
   | 'stand'
   | 'gather'
-  | 'sit';
+  | 'sit'
+  | 'build'
+  | 'remove';
 
 export type PromptKey =
   | 'place'
@@ -158,6 +160,8 @@ export interface Translations {
     torchLabel: string;
     torchAria: string;
     cancelBuildAria: string;
+    removeAria: string;
+    removeLabel: string;
     nightInAria: (sec: number) => string;
     defendLeftAria: (sec: number) => string;
   };
@@ -302,6 +306,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       stand: 'Stand',
       gather: 'Gather',
       sit: 'Sit',
+      build: 'Build',
+      remove: 'Remove',
     },
     prompts: {
       place: (label) => `Tap ice to place ${label}`,
@@ -340,6 +346,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       torchLabel: 'Torch',
       torchAria: 'Take fire torch from campfire',
       cancelBuildAria: 'Cancel placement',
+      removeAria: 'Remove nearby structure',
+      removeLabel: 'Remove',
       nightInAria: (sec) => `${sec} seconds until night`,
       defendLeftAria: (sec) => `${sec} seconds left to defend`,
     },
@@ -534,6 +542,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       stand: 'وقوف',
       gather: 'جمع',
       sit: 'جلوس',
+      build: 'بناء',
+      remove: 'إزالة',
     },
     prompts: {
       place: (label) => `اضغط على الجليد لوضع ${label}`,
@@ -572,6 +582,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       torchLabel: 'شعلة',
       torchAria: 'خذ شعلة نار من المخيم',
       cancelBuildAria: 'إلغاء البناء',
+      removeAria: 'إزالة البناء القريب',
+      removeLabel: 'إزالة',
       nightInAria: (sec) => `${sec} ثانية حتى حلول الليل`,
       defendLeftAria: (sec) => `${sec} ثانية متبقية للدفاع`,
     },
@@ -766,6 +778,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       stand: 'ایستادن',
       gather: 'جمع‌آوری',
       sit: 'نشستن',
+      build: 'ساختن',
+      remove: 'حذف',
     },
     prompts: {
       place: (label) => `برای ساخت ${label} روی یخ بزنید`,
@@ -804,6 +818,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       torchLabel: 'مشعل',
       torchAria: 'برداشتن مشعل آتش از کمپ',
       cancelBuildAria: 'لغو ساخت',
+      removeAria: 'حذف سازه نزدیک',
+      removeLabel: 'حذف',
       nightInAria: (sec) => `${sec} ثانیه تا شب`,
       defendLeftAria: (sec) => `${sec} ثانیه تا پایان شب`,
     },

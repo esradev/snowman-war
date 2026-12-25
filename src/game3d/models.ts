@@ -58,19 +58,35 @@ export interface TentRig {
   winGlowMat: THREE.MeshStandardMaterial;
 }
 
+export interface DogRig {
+  root: THREE.Group;
+  body: THREE.Group;
+  head: THREE.Group;
+  tail: THREE.Group;
+  frontLeftLeg: THREE.Group;
+  frontRightLeg: THREE.Group;
+  backLeftLeg: THREE.Group;
+  backRightLeg: THREE.Group;
+  eyeMats: THREE.MeshStandardMaterial[];
+}
+
 /** Dispose geometries and materials owned by a dynamically swapped 3D rig (leaves shared textures intact). */
 export function disposeObject3D(obj: THREE.Object3D): void {
+  const geos = new Set<THREE.BufferGeometry>();
+  const mats = new Set<THREE.Material>();
   obj.traverse((child) => {
-    if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
-      child.geometry.dispose();
+    if (child instanceof THREE.Mesh || child instanceof THREE.Line || child instanceof THREE.InstancedMesh) {
+      geos.add(child.geometry);
       const mat = child.material;
       if (Array.isArray(mat)) {
-        mat.forEach((m) => m.dispose());
-      } else {
-        mat.dispose();
+        mat.forEach((m) => mats.add(m));
+      } else if (mat) {
+        mats.add(mat);
       }
     }
   });
+  geos.forEach((g) => g.dispose());
+  mats.forEach((m) => m.dispose());
 }
 
 function addContactShadow(parent: THREE.Object3D, tex: THREE.Texture, radius: number, opacity = 0.48): THREE.Mesh {
@@ -2114,3 +2130,142 @@ export function createWoodNodeModel(tex: GameTextures): THREE.Group {
   g.add(cap);
   return g;
 }
+
+export function createDogModel(tex: GameTextures): DogRig {
+  const root = new THREE.Group();
+  addContactShadow(root, tex.contactShadow, 0.62, 0.46);
+
+  const darkFurMat = new THREE.MeshStandardMaterial({ color: 0x3f4c5c, roughness: 0.86, metalness: 0.02 });
+  const creamFurMat = new THREE.MeshStandardMaterial({ color: 0xeef4f8, roughness: 0.88, metalness: 0.0 });
+  const collarMat = new THREE.MeshStandardMaterial({ color: 0xd9483b, roughness: 0.48, metalness: 0.08 });
+  const brassMat = new THREE.MeshStandardMaterial({ color: 0xf2c85b, roughness: 0.28, metalness: 0.78 });
+  const noseMat = new THREE.MeshStandardMaterial({ color: 0x161b22, roughness: 0.25, metalness: 0.15 });
+  const eyeMat = new THREE.MeshStandardMaterial({
+    color: 0xffb347,
+    emissive: new THREE.Color(0xff9c2a),
+    emissiveIntensity: 0.25,
+    roughness: 0.18,
+  });
+
+  const body = new THREE.Group();
+  body.position.y = 0.48;
+  root.add(body);
+
+  // Main husky torso (dark charcoal back + cream belly/chest fluff)
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.34, 0.82), darkFurMat);
+  torso.castShadow = true;
+  torso.receiveShadow = true;
+  body.add(torso);
+
+  const belly = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.16, 0.76), creamFurMat);
+  belly.position.set(0, -0.11, 0.01);
+  belly.castShadow = true;
+  body.add(belly);
+
+  const chestFluff = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), creamFurMat);
+  chestFluff.scale.set(0.95, 0.92, 0.78);
+  chestFluff.position.set(0, 0.0, 0.35);
+  chestFluff.castShadow = true;
+  body.add(chestFluff);
+
+  // Red protective collar & brass tag
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.21, 0.04, 8, 16), collarMat);
+  collar.rotation.x = Math.PI / 2 - 0.28;
+  collar.position.set(0, 0.14, 0.36);
+  body.add(collar);
+
+  const tag = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.048, 0.018, 10), brassMat);
+  tag.rotation.x = Math.PI / 2;
+  tag.position.set(0, -0.02, 0.56);
+  body.add(tag);
+
+  // Articulated husky head (+Z forward)
+  const head = new THREE.Group();
+  head.position.set(0, 0.26, 0.44);
+  body.add(head);
+
+  const skull = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.29, 0.34), darkFurMat);
+  skull.castShadow = true;
+  head.add(skull);
+
+  const faceMask = new THREE.Mesh(new THREE.BoxGeometry(0.29, 0.19, 0.14), creamFurMat);
+  faceMask.position.set(0, -0.04, 0.12);
+  head.add(faceMask);
+
+  const muzzle = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.14, 0.22), creamFurMat);
+  muzzle.position.set(0, -0.06, 0.24);
+  muzzle.castShadow = true;
+  head.add(muzzle);
+
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.052, 8, 8), noseMat);
+  nose.scale.set(1.15, 0.82, 0.85);
+  nose.position.set(0, -0.015, 0.35);
+  head.add(nose);
+
+  // Pointed Arctic ears
+  for (const sx of [-1, 1]) {
+    const ear = new THREE.Mesh(new THREE.ConeGeometry(0.072, 0.18, 4), darkFurMat);
+    ear.position.set(sx * 0.11, 0.21, 0.01);
+    ear.rotation.z = -sx * 0.18;
+    ear.rotation.x = 0.12;
+    ear.castShadow = true;
+    head.add(ear);
+
+    const earInner = new THREE.Mesh(new THREE.ConeGeometry(0.038, 0.1, 4), creamFurMat);
+    earInner.position.set(sx * 0.11, 0.19, 0.04);
+    earInner.rotation.z = -sx * 0.18;
+    head.add(earInner);
+
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 6), eyeMat);
+    eye.position.set(sx * 0.095, 0.04, 0.185);
+    head.add(eye);
+  }
+
+  // Fluffy curled tail on pivot for happy wagging
+  const tail = new THREE.Group();
+  tail.position.set(0, 0.12, -0.39);
+  body.add(tail);
+
+  const tailSeg1 = new THREE.Mesh(new THREE.CapsuleGeometry(0.062, 0.24, 5, 8), darkFurMat);
+  tailSeg1.position.set(0, 0.13, -0.1);
+  tailSeg1.rotation.x = -0.68;
+  tailSeg1.castShadow = true;
+  tail.add(tailSeg1);
+
+  const tailTip = new THREE.Mesh(new THREE.SphereGeometry(0.072, 8, 8), creamFurMat);
+  tailTip.position.set(0, 0.28, -0.15);
+  tail.add(tailTip);
+
+  // 4 articulated legs with cream snow paws
+  const makeLeg = (x: number, z: number) => {
+    const leg = new THREE.Group();
+    leg.position.set(x, -0.12, z);
+    const upper = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.3, 0.12), darkFurMat);
+    upper.position.y = -0.15;
+    upper.castShadow = true;
+    const paw = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.08, 0.16), creamFurMat);
+    paw.position.set(0, -0.31, 0.025);
+    paw.castShadow = true;
+    leg.add(upper, paw);
+    body.add(leg);
+    return leg;
+  };
+
+  const frontLeftLeg = makeLeg(-0.15, 0.26);
+  const frontRightLeg = makeLeg(0.15, 0.26);
+  const backLeftLeg = makeLeg(-0.15, -0.27);
+  const backRightLeg = makeLeg(0.15, -0.27);
+
+  return {
+    root,
+    body,
+    head,
+    tail,
+    frontLeftLeg,
+    frontRightLeg,
+    backLeftLeg,
+    backRightLeg,
+    eyeMats: [eyeMat],
+  };
+}
+
