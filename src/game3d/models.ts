@@ -67,7 +67,26 @@ export interface DogRig {
   frontRightLeg: THREE.Group;
   backLeftLeg: THREE.Group;
   backRightLeg: THREE.Group;
+  furMats: THREE.MeshStandardMaterial[];
   eyeMats: THREE.MeshStandardMaterial[];
+  hpBarBg: THREE.Mesh;
+  hpBarFill: THREE.Mesh;
+}
+
+export interface WolfRig {
+  root: THREE.Group;
+  body: THREE.Group;
+  head: THREE.Group;
+  jaw: THREE.Mesh;
+  tail: THREE.Group;
+  frontLeftLeg: THREE.Group;
+  frontRightLeg: THREE.Group;
+  backLeftLeg: THREE.Group;
+  backRightLeg: THREE.Group;
+  furMats: THREE.MeshStandardMaterial[];
+  eyeMats: THREE.MeshStandardMaterial[];
+  hpBarBg: THREE.Mesh;
+  hpBarFill: THREE.Mesh;
 }
 
 /** Dispose geometries and materials owned by a dynamically swapped 3D rig (leaves shared textures intact). */
@@ -2256,6 +2275,25 @@ export function createDogModel(tex: GameTextures): DogRig {
   const backLeftLeg = makeLeg(-0.15, -0.27);
   const backRightLeg = makeLeg(0.15, -0.27);
 
+  // Floating friendly health bar (shown when wounded or recovering)
+  const hpBarBg = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.76, 0.1),
+    new THREE.MeshBasicMaterial({ color: 0x091620, transparent: true, opacity: 0.85, depthTest: false })
+  );
+  hpBarBg.position.set(0, 1.24, 0);
+  hpBarBg.renderOrder = 18;
+  hpBarBg.visible = false;
+  root.add(hpBarBg);
+
+  const hpBarFill = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.68, 0.062),
+    new THREE.MeshBasicMaterial({ color: 0x4de394, depthTest: false })
+  );
+  hpBarFill.position.set(0, 1.24, 0);
+  hpBarFill.renderOrder = 19;
+  hpBarFill.visible = false;
+  root.add(hpBarFill);
+
   return {
     root,
     body,
@@ -2265,7 +2303,165 @@ export function createDogModel(tex: GameTextures): DogRig {
     frontRightLeg,
     backLeftLeg,
     backRightLeg,
+    furMats: [darkFurMat, creamFurMat],
     eyeMats: [eyeMat],
+    hpBarBg,
+    hpBarFill,
+  };
+}
+
+export function createWolfModel(tex: GameTextures): WolfRig {
+  const root = new THREE.Group();
+  addContactShadow(root, tex.contactShadow, 0.85, 0.56);
+
+  const darkFurMat = new THREE.MeshStandardMaterial({ color: 0x2a313a, roughness: 0.88, metalness: 0.04 });
+  const maneFurMat = new THREE.MeshStandardMaterial({ color: 0x3b444f, roughness: 0.86, metalness: 0.04 });
+  const bellyFurMat = new THREE.MeshStandardMaterial({ color: 0x8b98a6, roughness: 0.9, metalness: 0.0 });
+  const noseMat = new THREE.MeshStandardMaterial({ color: 0x0e1116, roughness: 0.2, metalness: 0.18 });
+  const fangMat = new THREE.MeshStandardMaterial({ color: 0xf4f7fa, roughness: 0.25, metalness: 0.05 });
+  const eyeMat = new THREE.MeshStandardMaterial({
+    color: 0xff4538,
+    emissive: new THREE.Color(0xff2a1f),
+    emissiveIntensity: 1.9,
+    roughness: 0.12,
+  });
+
+  const body = new THREE.Group();
+  body.position.y = 0.64;
+  root.add(body);
+
+  // Sleek, menacing dire-wolf torso
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.38, 1.08), darkFurMat);
+  torso.castShadow = true;
+  torso.receiveShadow = true;
+  body.add(torso);
+
+  const belly = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.14, 0.96), bellyFurMat);
+  belly.position.set(0, -0.14, 0.02);
+  body.add(belly);
+
+  // Broad raised shoulder ruff / mane
+  const shoulder = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.44, 0.42), maneFurMat);
+  shoulder.position.set(0, 0.06, 0.34);
+  shoulder.castShadow = true;
+  body.add(shoulder);
+
+  for (let i = 0; i < 3; i++) {
+    const spike = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.22, 4), darkFurMat);
+    spike.position.set((i - 1) * 0.16, 0.34, 0.34);
+    spike.rotation.x = -0.35;
+    body.add(spike);
+  }
+
+  // Articulated wolf head (+Z forward)
+  const head = new THREE.Group();
+  head.position.set(0, 0.24, 0.62);
+  body.add(head);
+
+  const skull = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.28, 0.4), darkFurMat);
+  skull.castShadow = true;
+  head.add(skull);
+
+  const snout = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.12, 0.34), maneFurMat);
+  snout.position.set(0, -0.02, 0.28);
+  snout.castShadow = true;
+  head.add(snout);
+
+  const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.08, 0.28), bellyFurMat);
+  jaw.position.set(0, -0.11, 0.24);
+  head.add(jaw);
+
+  // Sharp white fangs peeking from snout
+  for (const sx of [-0.065, 0.065]) {
+    const fang = new THREE.Mesh(new THREE.ConeGeometry(0.024, 0.075, 4), fangMat);
+    fang.position.set(sx, -0.09, 0.39);
+    fang.rotation.x = Math.PI;
+    head.add(fang);
+  }
+
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), noseMat);
+  nose.scale.set(1.15, 0.8, 0.9);
+  nose.position.set(0, 0.02, 0.45);
+  head.add(nose);
+
+  // Swept-back sharp predator ears + piercing glowing red eyes
+  for (const sx of [-1, 1]) {
+    const ear = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.22, 4), darkFurMat);
+    ear.position.set(sx * 0.13, 0.21, -0.02);
+    ear.rotation.z = -sx * 0.28;
+    ear.rotation.x = -0.35;
+    ear.castShadow = true;
+    head.add(ear);
+
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 6), eyeMat);
+    eye.position.set(sx * 0.105, 0.045, 0.195);
+    head.add(eye);
+  }
+
+  // Long bushy low-carried tail
+  const tail = new THREE.Group();
+  tail.position.set(0, 0.08, -0.52);
+  body.add(tail);
+
+  const tailBody = new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.42, 5, 8), darkFurMat);
+  tailBody.position.set(0, -0.06, -0.24);
+  tailBody.rotation.x = 1.25;
+  tailBody.castShadow = true;
+  tail.add(tailBody);
+
+  // 4 agile longer legs
+  const makeLeg = (x: number, z: number) => {
+    const leg = new THREE.Group();
+    leg.position.set(x, -0.14, z);
+    const upper = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.44, 0.13), darkFurMat);
+    upper.position.y = -0.22;
+    upper.castShadow = true;
+    const paw = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.08, 0.18), noseMat);
+    paw.position.set(0, -0.45, 0.035);
+    paw.castShadow = true;
+    leg.add(upper, paw);
+    body.add(leg);
+    return leg;
+  };
+
+  const frontLeftLeg = makeLeg(-0.17, 0.36);
+  const frontRightLeg = makeLeg(0.17, 0.36);
+  const backLeftLeg = makeLeg(-0.17, -0.38);
+  const backRightLeg = makeLeg(0.17, -0.38);
+
+  // Floating health bar (shown when wounded)
+  const hpBarBg = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.92, 0.12),
+    new THREE.MeshBasicMaterial({ color: 0x091620, transparent: true, opacity: 0.85, depthTest: false })
+  );
+  hpBarBg.position.set(0, 1.48, 0);
+  hpBarBg.renderOrder = 18;
+  hpBarBg.visible = false;
+  root.add(hpBarBg);
+
+  const hpBarFill = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.84, 0.075),
+    new THREE.MeshBasicMaterial({ color: 0xff5a4f, depthTest: false })
+  );
+  hpBarFill.position.set(0, 1.48, 0);
+  hpBarFill.renderOrder = 19;
+  hpBarFill.visible = false;
+  root.add(hpBarFill);
+
+  return {
+    root,
+    body,
+    head,
+    jaw,
+    tail,
+    frontLeftLeg,
+    frontRightLeg,
+    backLeftLeg,
+    backRightLeg,
+    furMats: [darkFurMat, maneFurMat, bellyFurMat],
+    eyeMats: [eyeMat],
+    hpBarBg,
+    hpBarFill,
   };
 }
 

@@ -41,6 +41,7 @@ import {
   createSnowNodeModel,
   createSnowWallModel,
   createSnowmanModel,
+  createWolfModel,
   createWoodNodeModel,
   disposeObject3D,
   type CampfireRig,
@@ -50,6 +51,7 @@ import {
   type FamilyRole,
   type SnowmanRig,
   type TentRig,
+  type WolfRig,
 } from './models';
 import { createGameTextures, type GameTextures } from './textures';
 
@@ -119,6 +121,7 @@ interface Snowman3D {
   knockVx: number;
   knockVz: number;
   walkPhase: number;
+  lungeTimer: number;
   melting: number;
   rig: SnowmanRig;
 }
@@ -181,12 +184,40 @@ interface Dog3D {
   z: number;
   facing: number;
   walkPhase: number;
+  hp: number;
+  maxHp: number;
+  hitFlash: number;
+  knockVx: number;
+  knockVz: number;
+  downed: boolean;
+  injuredYelpCooldown: number;
   attackCooldown: number;
   barkCooldown: number;
   lungeTimer: number;
   waitTimer: number;
   targetX: number;
   targetZ: number;
+}
+
+interface Wolf3D {
+  id: number;
+  x: number;
+  z: number;
+  hp: number;
+  maxHp: number;
+  speed: number;
+  damage: number;
+  facing: number;
+  attackCooldown: number;
+  hitFlash: number;
+  knockVx: number;
+  knockVz: number;
+  walkPhase: number;
+  lungeTimer: number;
+  howlCooldown: number;
+  fleeing: boolean;
+  fleeTimer: number;
+  rig: WolfRig;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -264,13 +295,17 @@ export class Frosthole3DEngine {
   private bannerDay = 1;
   private bannerTimer = 0;
   private gameOverReason: string | null = null;
-  private gameOverReasonKey: 'froze' | 'tent' | 'snowmen' | null = null;
+  private gameOverReasonKey: 'froze' | 'tent' | 'snowmen' | 'wolves' | null = null;
   private onLevelComplete?: (levelId: number, stars: number) => void;
+  private outcomeTime = 0;
+  private celebrationBurstTimer = 0;
+  private wolfSpawnTimer = 5.5;
 
   private nextId = 1;
   private structures: Structure3D[] = [];
   private nodes: ResourceNode3D[] = [];
   private snowmen: Snowman3D[] = [];
+  private wolves: Wolf3D[] = [];
   private fishDrops: FishDrop3D[] = [];
   private particles: Particle3D[] = [];
   private debris: Debris3D[] = [];
@@ -286,6 +321,8 @@ export class Frosthole3DEngine {
   private pFacing = Math.PI * 0.35;
   private pWalkPhase = 0;
   private pSitting = true;
+  private pKnockVx = 0;
+  private pKnockVz = 0;
   private pHp = 100;
   private pMaxHp = 100;
   private pWarmth = 100;
@@ -876,6 +913,10 @@ export class Frosthole3DEngine {
       this.scene.remove(sm.rig.root);
       disposeObject3D(sm.rig.root);
     }
+    for (const wf of this.wolves) {
+      this.scene.remove(wf.rig.root);
+      disposeObject3D(wf.rig.root);
+    }
     for (const fd of this.fishDrops) {
       this.scene.remove(fd.mesh);
       disposeObject3D(fd.mesh);
@@ -901,6 +942,7 @@ export class Frosthole3DEngine {
     this.structures = [];
     this.nodes = [];
     this.snowmen = [];
+    this.wolves = [];
     this.fishDrops = [];
     this.particles = [];
     this.debris = [];
@@ -912,7 +954,10 @@ export class Frosthole3DEngine {
     this.torchLit = false;
     this.torchFuel = 0;
     this.wolfHowlTimer = 8;
+    this.wolfSpawnTimer = 5.5;
     this.dogBarkTimer = 10;
+    this.outcomeTime = 0;
+    this.celebrationBurstTimer = 0;
     this.stepSoundTimer = 0;
     this.activeTask = null;
     this.taskFxTimer = 0;
@@ -920,6 +965,8 @@ export class Frosthole3DEngine {
     this.pHp = 100;
     this.pWarmth = 100;
     this.pSitting = true;
+    this.pKnockVx = 0;
+    this.pKnockVz = 0;
     this.px = level.playerStart.x;
     this.pz = level.playerStart.z;
     this.pFacing = Math.atan2(level.playerStart.faceX - this.px, level.playerStart.faceZ - this.pz);
@@ -1156,6 +1203,13 @@ export class Frosthole3DEngine {
       z: sz,
       facing: Math.atan2(this.px - sx, this.pz - sz),
       walkPhase: 0,
+      hp: 120,
+      maxHp: 120,
+      hitFlash: 0,
+      knockVx: 0,
+      knockVz: 0,
+      downed: false,
+      injuredYelpCooldown: 0,
       attackCooldown: 0.2,
       barkCooldown: 4.5,
       lungeTimer: 0,
@@ -1206,8 +1260,13 @@ export class Frosthole3DEngine {
     this.swingTimer = 0.28;
     this.attackCooldownTimer = this.attackCooldownDuration;
 
-    // Hit ONLY the closest nearby snowman within tight melee reach
+    // Hit the closest living wolf or snowman within tight melee reach
     const sm = this.findNearestSnowmanInReach(MELEE_RANGE);
+    const wf = this.findNearestWolfInReach(MELEE_RANGE + 0.15);
+    if (wf && (!sm || dist2(this.px, this.pz, wf.x, wf.z) < dist2(this.px, this.pz, sm.x, sm.z))) {
+      this.hitWolf(wf);
+      return;
+    }
     if (sm) {
       this.hitSnowman(sm);
       return;
@@ -1368,8 +1427,13 @@ export class Frosthole3DEngine {
       return;
     }
 
-    // 2. Whack ONLY the single closest snowman in melee reach
+    // 2. Whack the closest living wolf or snowman in melee reach
     const sm = this.findNearestSnowmanInReach(MELEE_RANGE);
+    const wf = this.findNearestWolfInReach(MELEE_RANGE + 0.15);
+    if (wf && (!sm || dist2(this.px, this.pz, wf.x, wf.z) < dist2(this.px, this.pz, sm.x, sm.z))) {
+      this.hitWolf(wf);
+      return;
+    }
     if (sm) {
       this.hitSnowman(sm);
       return;
@@ -1941,9 +2005,144 @@ export class Frosthole3DEngine {
       knockVx: 0,
       knockVz: 0,
       walkPhase: Math.random() * 6,
+      lungeTimer: 0,
       melting: 0,
       rig,
     });
+  }
+
+  private findNearestWolfInReach(maxDist: number): Wolf3D | null {
+    let best: Wolf3D | null = null;
+    let bestDist = Infinity;
+    const fx = Math.sin(this.pFacing);
+    const fz = Math.cos(this.pFacing);
+
+    for (const w of this.wolves) {
+      if (w.fleeing) continue;
+      const dx = w.x - this.px;
+      const dz = w.z - this.pz;
+      const d = Math.hypot(dx, dz);
+      if (d > maxDist) continue;
+      if (d > 1.35) {
+        const dot = (dx * fx + dz * fz) / d;
+        if (dot < -0.2) continue;
+      }
+      if (d < bestDist) {
+        bestDist = d;
+        best = w;
+      }
+    }
+    return best;
+  }
+
+  private spawnWolf(): void {
+    const a = Math.random() * Math.PI * 2;
+    const r = this.lakeRadius - 1.2;
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+
+    const e = this.currentLevel.enemies;
+    const hp = Math.round(e.baseHp * 0.88 + (this.day - 1) * 12);
+    const speed = 3.25 + (this.currentLevel.id - 3) * 0.25 + Math.min(0.45, (this.day - 1) * 0.1);
+    const damage = Math.round(e.damage * 0.95);
+    const rig = createWolfModel(this.textures);
+    rig.root.position.set(x, 0, z);
+    this.scene.add(rig.root);
+
+    this.wolves.push({
+      id: this.nextId++,
+      x,
+      z,
+      hp,
+      maxHp: hp,
+      speed,
+      damage,
+      facing: Math.atan2(this.px - x, this.pz - z),
+      attackCooldown: 0.5,
+      hitFlash: 0,
+      knockVx: 0,
+      knockVz: 0,
+      walkPhase: Math.random() * 6,
+      lungeTimer: 0,
+      howlCooldown: 9 + Math.random() * 6,
+      fleeing: false,
+      fleeTimer: 0,
+      rig,
+    });
+    sound.playWolfHowl(0.88);
+  }
+
+  private hitWolf(wf: Wolf3D): void {
+    this.pSitting = false;
+    const dx = wf.x - this.px;
+    const dz = wf.z - this.pz;
+    const d = Math.hypot(dx, dz) || 1;
+    this.pFacing = Math.atan2(dx, dz);
+    this.swingTimer = 0.28;
+    this.attackCooldownTimer = this.attackCooldownDuration;
+
+    const usingFire = this.torchLit && this.torchFuel > 0;
+    const dmg = usingFire ? 48 : 28;
+    const knock = usingFire ? 11.8 : 7.8;
+    wf.hp -= dmg;
+    wf.hitFlash = 1;
+    wf.knockVx = (dx / d) * knock;
+    wf.knockVz = (dz / d) * knock;
+
+    if (usingFire) {
+      sound.playTorchHit();
+      this.spawnBurst(wf.x, 0.95, wf.z, 0xff8c26, 15, 4.2);
+      this.torchFuel = Math.max(0, this.torchFuel - 4);
+      if (this.torchFuel <= 0) this.torchLit = false;
+    } else {
+      sound.playHitSnowman();
+      this.spawnBurst(wf.x, 0.95, wf.z, 0xd8e4ee, 10, 3.4);
+    }
+    this.shakeTimer = usingFire ? 0.16 : 0.11;
+
+    if (wf.hp <= 0) {
+      this.destroyWolf(wf, dx / d, dz / d);
+      this.stats.snowmenMelted += 1;
+      this.inventory.wood += 1;
+      if (Math.random() < 0.65) this.inventory.fish += 1;
+      this.shakeTimer = 0.22;
+      sound.playSnowmanMelt();
+    }
+    this.emitHud(true);
+  }
+
+  private destroyWolf(wf: Wolf3D, pushX: number, pushZ: number): void {
+    this.spawnBurst(wf.x, 0.85, wf.z, 0x3b444f, 16, 4.5);
+    this.spawnBurst(wf.x, 1.0, wf.z, 0xff5a4f, 8, 3.6);
+    for (let i = 0; i < 4; i++) {
+      if (this.debris.length > 72) break;
+      const mesh = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(0.14 + Math.random() * 0.08, 0),
+        new THREE.MeshStandardMaterial({ color: i % 2 === 0 ? 0x2a313a : 0x8b98a6, roughness: 0.9 })
+      );
+      mesh.position.set(wf.x, 0.6, wf.z);
+      this.scene.add(mesh);
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 2.6 + Math.random() * 2.4;
+      this.debris.push({
+        mesh,
+        vx: Math.cos(ang) * spd + pushX * 2.5,
+        vy: 3.4 + Math.random() * 2.4,
+        vz: Math.sin(ang) * spd + pushZ * 2.5,
+        rx: (Math.random() - 0.5) * 14,
+        ry: (Math.random() - 0.5) * 14,
+        rz: (Math.random() - 0.5) * 14,
+        gravity: 13.5,
+        groundY: 0.12,
+        life: 0,
+        maxLife: 1.1 + Math.random() * 0.4,
+        startScale: 1,
+      });
+    }
+    this.scene.remove(wf.rig.root);
+    disposeObject3D(wf.rig.root);
+    const idx = this.wolves.indexOf(wf);
+    if (idx >= 0) this.wolves.splice(idx, 1);
   }
 
   private spawnBurst(x: number, y: number, z: number, colorHex: number, count: number, speed: number): void {
@@ -2020,7 +2219,7 @@ export class Frosthole3DEngine {
     if (this.fishingActive && this.fishingPhase === 'bite') {
       return { label: 'Reel!', key: 'reel', prompt: 'Tap Reel to catch fish!', promptKey: 'reel' };
     }
-    if (this.findNearestSnowmanInReach(MELEE_RANGE + 0.15)) {
+    if (this.findNearestSnowmanInReach(MELEE_RANGE + 0.15) || this.findNearestWolfInReach(MELEE_RANGE + 0.2)) {
       return { label: 'Hit', key: 'hit', prompt: 'Snowman nearby — tap Hit!', promptKey: 'hit' };
     }
     if (this.findNearestUnfinished(4.0)) {
@@ -2122,7 +2321,9 @@ export class Frosthole3DEngine {
       fishingBite: this.fishingActive && this.fishingPhase === 'bite',
       nearFire: this.pNearFire,
       sheltered: this.pSheltered,
-      activeSnowmen: this.snowmen.filter((s) => s.melting <= 0).length,
+      activeSnowmen:
+        this.snowmen.filter((s) => s.melting <= 0).length +
+        this.wolves.filter((w) => !w.fleeing).length,
       promptText: act.prompt,
       promptKey: act.promptKey,
       promptBuildId: act.promptBuildId,
@@ -2222,6 +2423,44 @@ export class Frosthole3DEngine {
       }
     }
 
+    // Celebratory win orbit & golden firework bursts
+    if (this.mode === 'LEVEL_COMPLETE') {
+      this.outcomeTime += dt;
+      const offset = _v1.subVectors(this.camera.position, this.controls.target);
+      offset.applyAxisAngle(_v2.set(0, 1, 0), dt * 0.36);
+      const targetLen = 9.4;
+      offset.setLength(THREE.MathUtils.lerp(offset.length(), targetLen, Math.min(1, dt * 1.4)));
+      offset.y = THREE.MathUtils.lerp(offset.y, 4.8 + Math.sin(this.outcomeTime * 1.1) * 0.35, Math.min(1, dt * 1.4));
+      this.camera.position.copy(this.controls.target).add(offset);
+
+      this.celebrationBurstTimer -= dt;
+      if (this.celebrationBurstTimer <= 0) {
+        this.celebrationBurstTimer = 0.62;
+        const palette = [0xffd15c, 0x62f2ba, 0xff9b54, 0x7de3ff, 0xff85a2];
+        const ang = Math.random() * Math.PI * 2;
+        const dist = 1.6 + Math.random() * 3.8;
+        const bx = this.px + Math.cos(ang) * dist;
+        const bz = this.pz + Math.sin(ang) * dist;
+        this.spawnBurst(bx, 1.8 + Math.random() * 1.9, bz, palette[Math.floor(Math.random() * palette.length)], 14, 4.6);
+      }
+    }
+
+    // Dramatic defeat pull-back & swirling chill frost motes
+    if (this.mode === 'GAME_OVER') {
+      this.outcomeTime += dt;
+      const offset = _v1.subVectors(this.camera.position, this.controls.target);
+      offset.applyAxisAngle(_v2.set(0, 1, 0), dt * 0.12);
+      offset.setLength(THREE.MathUtils.lerp(offset.length(), 15.8, Math.min(1, dt * 0.8)));
+      offset.y = THREE.MathUtils.lerp(offset.y, 8.6, Math.min(1, dt * 0.8));
+      this.camera.position.copy(this.controls.target).add(offset);
+
+      if (Math.random() < dt * 8) {
+        const ang = Math.random() * Math.PI * 2;
+        const dist = 0.8 + Math.random() * 2.2;
+        this.spawnBurst(this.px + Math.cos(ang) * dist, 0.4 + Math.random() * 1.2, this.pz + Math.sin(ang) * dist, 0x9ce3ff, 1, 1.2);
+      }
+    }
+
     // Update sky/aurora/lighting mood
     this.updateAtmosphere(dt);
     this.updateStructures(dt);
@@ -2296,6 +2535,17 @@ export class Frosthole3DEngine {
               this.stats.snowmenMelted += 1;
             }
           }
+          for (const wf of this.wolves) {
+            if (!wf.fleeing) {
+              wf.fleeing = true;
+              wf.fleeTimer = 0;
+            }
+          }
+          if (this.dog) {
+            this.dog.hp = this.dog.maxHp;
+            this.dog.downed = false;
+            this.dog.hitFlash = 0;
+          }
         }
         this.prevPhase = phase;
       }
@@ -2303,10 +2553,11 @@ export class Frosthole3DEngine {
       this.updatePlayer(dt, phase);
       this.updateFishing(dt);
       this.updateSnowmen(dt, phase);
+      this.updateWolves(dt, phase);
       this.updateNodes(dt);
 
-      // Periodic eerie wolf howl during winter night when snowmen prowl
-      if (phase === 'NIGHT' && this.snowmen.some((s) => s.melting <= 0)) {
+      // Periodic eerie wolf howl during winter night when snowmen or wolves prowl
+      if (phase === 'NIGHT' && (this.snowmen.some((s) => s.melting <= 0) || this.wolves.some((w) => !w.fleeing))) {
         this.wolfHowlTimer -= dt;
         if (this.wolfHowlTimer <= 0) {
           this.wolfHowlTimer = 14 + Math.random() * 9;
@@ -2364,6 +2615,44 @@ export class Frosthole3DEngine {
     // Blend sky/fog color between level day sky and deep spooky midnight
     const nightCol = new THREE.Color(this.currentLevel.theme.nightSkyHex).multiplyScalar(0.32);
     _color.setHex(this.currentLevel.theme.daySkyHex).lerp(nightCol, d);
+
+    if (this.mode === 'LEVEL_COMPLETE') {
+      const winBlend = clamp(this.outcomeTime * 0.7, 0, 1);
+      _color.lerp(new THREE.Color(0x3a647a), winBlend * 0.85);
+      this.scene.background = _color;
+      this.fog.color.copy(_color);
+      this.fog.density = THREE.MathUtils.lerp(this.fog.density, 0.011, Math.min(1, dt * 1.6));
+      this.hemiLight.intensity = THREE.MathUtils.lerp(this.hemiLight.intensity, 1.45, Math.min(1, dt * 1.6));
+      this.keyLight.intensity = THREE.MathUtils.lerp(this.keyLight.intensity, 2.3, Math.min(1, dt * 1.6));
+      this.keyLight.color.lerp(new THREE.Color(0xffe19c), Math.min(1, dt * 1.5));
+      this.rimLight.intensity = THREE.MathUtils.lerp(this.rimLight.intensity, 0.9, Math.min(1, dt * 1.6));
+      for (let i = 0; i < this.auroraMeshes.length; i++) {
+        const m = this.auroraMeshes[i];
+        const mat = m.material as THREE.MeshBasicMaterial;
+        mat.opacity = 0.34 - i * 0.06;
+        m.rotation.y += dt * (0.14 + i * 0.05);
+      }
+      return;
+    }
+
+    if (this.mode === 'GAME_OVER') {
+      const loseBlend = clamp(this.outcomeTime * 0.6, 0, 1);
+      _color.lerp(new THREE.Color(0x061019), loseBlend * 0.82);
+      this.scene.background = _color;
+      this.fog.color.copy(_color);
+      this.fog.density = THREE.MathUtils.lerp(this.fog.density, 0.046, Math.min(1, dt * 1.2));
+      this.hemiLight.intensity = THREE.MathUtils.lerp(this.hemiLight.intensity, 0.24, Math.min(1, dt * 1.2));
+      this.keyLight.intensity = THREE.MathUtils.lerp(this.keyLight.intensity, 0.28, Math.min(1, dt * 1.2));
+      this.rimLight.intensity = THREE.MathUtils.lerp(this.rimLight.intensity, 0.36, Math.min(1, dt * 1.2));
+      for (let i = 0; i < this.auroraMeshes.length; i++) {
+        const m = this.auroraMeshes[i];
+        const mat = m.material as THREE.MeshBasicMaterial;
+        mat.opacity = 0.08;
+        m.rotation.y += dt * 0.02;
+      }
+      return;
+    }
+
     this.scene.background = _color;
     this.fog.color.copy(_color);
 
@@ -2513,6 +2802,21 @@ export class Frosthole3DEngine {
   }
 
   private updatePlayer(dt: number, phase: DayPhase): void {
+    // Apply brief knockback impulse when struck by a snowman or wolf
+    if (Math.hypot(this.pKnockVx, this.pKnockVz) > 0.1) {
+      const kx = this.px + this.pKnockVx * dt;
+      const kz = this.pz + this.pKnockVz * dt;
+      if (Math.hypot(kx, this.pz) < this.lakeRadius - 0.8 && !this.collidesSolid(kx, this.pz, 0.48)) {
+        this.px = kx;
+      }
+      if (Math.hypot(this.px, kz) < this.lakeRadius - 0.8 && !this.collidesSolid(this.px, kz, 0.48)) {
+        this.pz = kz;
+      }
+      const decay = Math.pow(0.03, dt);
+      this.pKnockVx *= decay;
+      this.pKnockVz *= decay;
+    }
+
     // Combine keyboard & mobile virtual joystick
     let inputX = this.joyX;
     let inputY = this.joyY;
@@ -2756,7 +3060,25 @@ export class Frosthole3DEngine {
       r.slashArc.visible = false;
     }
 
-    if (this.pSitting) {
+    if (this.mode === 'LEVEL_COMPLETE') {
+      // Joyful jumping celebration with arms raised toward the golden sunrise!
+      const hop = Math.abs(Math.sin(this.outcomeTime * 6.5));
+      r.body.position.y = hop * 0.34;
+      r.body.rotation.x = -0.08;
+      r.leftLeg.rotation.x = -hop * 0.45;
+      r.rightLeg.rotation.x = -hop * 0.3;
+      r.leftArm.rotation.x = -2.45 + Math.sin(this.outcomeTime * 11) * 0.28;
+      r.rightArm.rotation.x = -2.45 - Math.sin(this.outcomeTime * 11) * 0.28;
+    } else if (this.mode === 'GAME_OVER') {
+      // Slumped exhausted defeat pose with gentle cold shiver
+      const shiver = Math.sin(this.outcomeTime * 22) * 0.025;
+      r.body.position.y = -0.28;
+      r.body.rotation.x = 0.48 + shiver;
+      r.leftLeg.rotation.x = -1.25;
+      r.rightLeg.rotation.x = -1.25;
+      r.leftArm.rotation.x = -0.65 + shiver;
+      r.rightArm.rotation.x = -0.65 - shiver;
+    } else if (this.pSitting) {
       r.body.position.y = -0.22 + Math.sin(this.elapsed * 2.1) * 0.02;
       r.body.rotation.x = 0;
       r.leftLeg.rotation.x = -1.1;
@@ -2941,7 +3263,15 @@ export class Frosthole3DEngine {
       fm.rig.root.rotation.y = fm.facing;
       fm.rig.root.scale.setScalar(visScale);
 
-      if (moving) {
+      if (this.mode === 'LEVEL_COMPLETE') {
+        const hop = Math.abs(Math.sin(this.outcomeTime * (isGirl ? 7.4 : 6.0) + (isGirl ? 1.1 : 0)));
+        fm.rig.body.position.y = hop * (isGirl ? 0.28 : 0.22);
+        fm.rig.leftLeg.rotation.x = -hop * 0.35;
+        fm.rig.rightLeg.rotation.x = -hop * 0.25;
+        fm.rig.leftArm.rotation.x = -2.35 + Math.sin(this.outcomeTime * 10 + (isGirl ? 1 : 0)) * 0.3;
+        fm.rig.rightArm.rotation.x = -2.35 - Math.sin(this.outcomeTime * 10 + (isGirl ? 1 : 0)) * 0.3;
+        fm.rig.rightArm.rotation.z = -0.25;
+      } else if (moving) {
         const stride = Math.sin(fm.walkPhase) * (isGirl ? 0.7 : 0.55);
         fm.rig.body.position.y = Math.abs(Math.sin(fm.walkPhase)) * (isGirl ? 0.06 : 0.04);
         fm.rig.leftLeg.rotation.x = stride;
@@ -2969,6 +3299,55 @@ export class Frosthole3DEngine {
     }
   }
 
+  private damagePlayer(amount: number, dirX: number, dirZ: number, source: 'snowmen' | 'wolves'): void {
+    const len = Math.hypot(dirX, dirZ) || 1;
+    const nx = dirX / len;
+    const nz = dirZ / len;
+    this.pHp = Math.max(0, this.pHp - amount);
+    const chillMult = source === 'snowmen' ? 0.8 : 0.55;
+    this.pWarmth = Math.max(0, this.pWarmth - Math.round(amount * chillMult));
+    this.pSitting = false;
+    this.pKnockVx = nx * (source === 'wolves' ? 5.6 : 4.6);
+    this.pKnockVz = nz * (source === 'wolves' ? 5.6 : 4.6);
+    this.shakeTimer = source === 'wolves' ? 0.24 : 0.2;
+    this.spawnBurst(this.px, 0.95, this.pz, source === 'wolves' ? 0xff9b8f : 0xcff0ff, 8, 2.8);
+    sound.playPlayerHurt();
+    if (this.pHp <= 0) {
+      if (source === 'wolves') {
+        this.triggerGameOver('Taken down by a pack of arctic wolves.', 'wolves');
+      } else {
+        this.triggerGameOver('Overwhelmed by frost snowmen.', 'snowmen');
+      }
+    }
+  }
+
+  private damageDog(amount: number, dirX: number, dirZ: number, source: 'snowmen' | 'wolves'): void {
+    const dog = this.dog;
+    if (!dog || dog.downed) return;
+    const len = Math.hypot(dirX, dirZ) || 1;
+    const nx = dirX / len;
+    const nz = dirZ / len;
+    dog.hp = Math.max(0, dog.hp - amount);
+    dog.hitFlash = 1.0;
+    dog.knockVx = nx * (source === 'wolves' ? 6.2 : 5.0);
+    dog.knockVz = nz * (source === 'wolves' ? 6.2 : 5.0);
+    this.spawnBurst(dog.x, 0.65, dog.z, source === 'wolves' ? 0xff9e8f : 0xd8f3ff, 7, 2.6);
+    if (dist2(dog.x, dog.z, this.px, this.pz) < 12) {
+      this.shakeTimer = Math.max(this.shakeTimer, 0.08);
+    }
+    if (dog.injuredYelpCooldown <= 0) {
+      dog.injuredYelpCooldown = 1.4;
+      sound.playDogBark(0.68);
+    } else {
+      sound.playPlayerHurt();
+    }
+    if (dog.hp <= 0) {
+      dog.downed = true;
+      dog.barkCooldown = 2.5;
+      this.spawnBurst(dog.x, 0.55, dog.z, 0xe8f3fa, 10, 2.4);
+    }
+  }
+
   private updateDog(dt: number, phase: DayPhase): void {
     const dog = this.dog;
     if (!dog) return;
@@ -2976,14 +3355,49 @@ export class Frosthole3DEngine {
     dog.attackCooldown = Math.max(0, dog.attackCooldown - dt);
     dog.barkCooldown = Math.max(0, dog.barkCooldown - dt);
     dog.lungeTimer = Math.max(0, dog.lungeTimer - dt);
+    dog.hitFlash = Math.max(0, dog.hitFlash - dt * 4.2);
+    dog.injuredYelpCooldown = Math.max(0, dog.injuredYelpCooldown - dt);
+
+    if (Math.hypot(dog.knockVx, dog.knockVz) > 0.1) {
+      const kx = dog.x + dog.knockVx * dt;
+      const kz = dog.z + dog.knockVz * dt;
+      if (Math.hypot(kx, dog.z) < this.lakeRadius - 1.1 && !this.collidesSolid(kx, dog.z, 0.34)) {
+        dog.x = kx;
+      }
+      if (Math.hypot(dog.x, kz) < this.lakeRadius - 1.1 && !this.collidesSolid(dog.x, kz, 0.34)) {
+        dog.z = kz;
+      }
+      const decay = Math.pow(0.035, dt);
+      dog.knockVx *= decay;
+      dog.knockVz *= decay;
+    }
 
     const isPlaying = this.mode === 'PLAYING' && !this.tourPaused;
     const fire = this.structures.find((s) => s.type === 'campfire' && this.isStructureBuilt(s) && (s.fuel ?? 0) > 0);
     const tent = this.structures.find((s) => s.type === 'tent');
 
-    // Find closest living snowman threatening camp or player
+    // Recover dog HP when resting or during calm daytime / near fire
+    if (isPlaying && dog.hp < dog.maxHp) {
+      const nearFire = fire ? dist2(dog.x, dog.z, fire.x, fire.z) < 6.0 : false;
+      const regen = dog.downed
+        ? phase === 'DAY' || nearFire
+          ? 11.5
+          : 6.0
+        : phase === 'DAY' || nearFire
+          ? 3.8
+          : 0.7;
+      dog.hp = Math.min(dog.maxHp, dog.hp + regen * dt);
+      if (dog.downed && dog.hp >= dog.maxHp * 0.6) {
+        dog.downed = false;
+        sound.playDogBark(0.75);
+        this.spawnBurst(dog.x, 0.7, dog.z, 0x7ef0a8, 10, 2.5);
+      }
+    }
+
+    // Find closest living snowman or wolf threatening camp or player (skip while downed/resting)
     let targetSm: Snowman3D | null = null;
-    if (isPlaying) {
+    let targetWf: Wolf3D | null = null;
+    if (isPlaying && !dog.downed) {
       let bestDist = Infinity;
       for (const sm of this.snowmen) {
         if (sm.melting > 0) continue;
@@ -2994,6 +3408,19 @@ export class Frosthole3DEngine {
         if (threatScore < 20 && threatScore < bestDist) {
           bestDist = threatScore;
           targetSm = sm;
+          targetWf = null;
+        }
+      }
+      for (const wf of this.wolves) {
+        if (wf.fleeing) continue;
+        const dPlayer = dist2(this.px, this.pz, wf.x, wf.z);
+        const dTent = tent ? dist2(tent.x, tent.z, wf.x, wf.z) : dPlayer;
+        const dDog = dist2(dog.x, dog.z, wf.x, wf.z);
+        const threatScore = Math.min(dPlayer, dTent) * 0.7 + dDog * 0.25;
+        if (threatScore < 22 && threatScore < bestDist) {
+          bestDist = threatScore;
+          targetWf = wf;
+          targetSm = null;
         }
       }
     }
@@ -3002,10 +3429,32 @@ export class Frosthole3DEngine {
     let speedMult = 1;
     let alertMode = false;
 
-    if (targetSm) {
+    const targetEntity = targetWf ?? targetSm;
+    if (dog.downed) {
+      // Injured dog retreats to shelter beside the tent/fire to curl up and heal
+      const restX = tent ? tent.x + 2.1 : fire ? fire.x + 1.4 : this.px;
+      const restZ = tent ? tent.z + 1.5 : fire ? fire.z + 1.4 : this.pz;
+      const dRest = dist2(dog.x, dog.z, restX, restZ);
+      if (dRest > 1.0) {
+        const dx = restX - dog.x;
+        const dz = restZ - dog.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const stepX = (dx / d) * Math.min(d - 0.6, 4.4 * dt);
+        const stepZ = (dz / d) * Math.min(d - 0.6, 4.4 * dt);
+        if (!this.collidesSolid(dog.x + stepX, dog.z, 0.34)) dog.x += stepX;
+        if (!this.collidesSolid(dog.x, dog.z + stepZ, 0.34)) dog.z += stepZ;
+        const desiredFacing = Math.atan2(dx, dz);
+        let diff = desiredFacing - dog.facing;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        dog.facing += diff * Math.min(1, dt * 8);
+        dog.walkPhase += dt * 11;
+        moving = true;
+      }
+    } else if (targetEntity) {
       alertMode = true;
-      const dx = targetSm.x - dog.x;
-      const dz = targetSm.z - dog.z;
+      const dx = targetEntity.x - dog.x;
+      const dz = targetEntity.z - dog.z;
       const d = Math.hypot(dx, dz) || 1;
       const desiredFacing = Math.atan2(dx, dz);
       let diff = desiredFacing - dog.facing;
@@ -3013,15 +3462,21 @@ export class Frosthole3DEngine {
       while (diff < -Math.PI) diff += Math.PI * 2;
       dog.facing += diff * Math.min(1, dt * 12);
 
-      // Alert bark when charging a snowman
+      // Alert bark when charging a snowman or wolf
       if (d < 13 && dog.barkCooldown <= 0) {
         dog.barkCooldown = 5.5 + Math.random() * 3.5;
         sound.playDogBark(0.84);
       }
 
-      const biteRange = targetSm.variant === 'boss' ? 1.85 : targetSm.variant === 'brute' ? 1.55 : 1.38;
+      const biteRange = targetSm
+        ? targetSm.variant === 'boss'
+          ? 1.85
+          : targetSm.variant === 'brute'
+            ? 1.55
+            : 1.38
+        : 1.45;
       if (d > biteRange) {
-        const chaseSpeed = 5.8;
+        const chaseSpeed = targetWf ? 6.1 : 5.8;
         const stepX = (dx / d) * Math.min(d - biteRange * 0.5, chaseSpeed * dt);
         const stepZ = (dz / d) * Math.min(d - biteRange * 0.5, chaseSpeed * dt);
         if (!this.collidesSolid(dog.x + stepX, dog.z, 0.34)) dog.x += stepX;
@@ -3030,27 +3485,48 @@ export class Frosthole3DEngine {
         moving = true;
         speedMult = 1.4;
       } else if (dog.attackCooldown <= 0) {
-        // Loyal dog bites snowman with knockback & frost burst!
+        // Loyal dog bites threat with knockback & burst!
         dog.attackCooldown = 1.05;
         dog.lungeTimer = 0.24;
-        targetSm.hp -= 18;
-        targetSm.hitFlash = 0.9;
-        targetSm.knockVx = (dx / d) * 6.0;
-        targetSm.knockVz = (dz / d) * 6.0;
-        this.spawnBurst(targetSm.x, 0.85, targetSm.z, 0xe8f6ff, 9, 3.0);
-        if (dog.barkCooldown <= 0.4) {
-          dog.barkCooldown = 4.2;
-          sound.playDogBark(0.75);
-        } else {
-          sound.playHitSnowman();
-        }
-        if (targetSm.hp <= 0) {
-          this.destroySnowman(targetSm, dx / d, dz / d, true);
-          this.stats.snowmenMelted += 1;
-          this.inventory.snow += 2;
-          if (Math.random() < 0.5) this.inventory.ice += 1;
-          sound.playSnowmanMelt();
-          this.emitHud(true);
+        if (targetWf) {
+          targetWf.hp -= 20;
+          targetWf.hitFlash = 0.95;
+          targetWf.knockVx = (dx / d) * 6.4;
+          targetWf.knockVz = (dz / d) * 6.4;
+          this.spawnBurst(targetWf.x, 0.85, targetWf.z, 0xd8e4ee, 8, 3.0);
+          if (dog.barkCooldown <= 0.4) {
+            dog.barkCooldown = 4.0;
+            sound.playDogBark(0.8);
+          } else {
+            sound.playHitSnowman();
+          }
+          if (targetWf.hp <= 0) {
+            this.destroyWolf(targetWf, dx / d, dz / d);
+            this.stats.snowmenMelted += 1;
+            this.inventory.wood += 1;
+            sound.playSnowmanMelt();
+            this.emitHud(true);
+          }
+        } else if (targetSm) {
+          targetSm.hp -= 18;
+          targetSm.hitFlash = 0.9;
+          targetSm.knockVx = (dx / d) * 6.0;
+          targetSm.knockVz = (dz / d) * 6.0;
+          this.spawnBurst(targetSm.x, 0.85, targetSm.z, 0xe8f6ff, 9, 3.0);
+          if (dog.barkCooldown <= 0.4) {
+            dog.barkCooldown = 4.2;
+            sound.playDogBark(0.75);
+          } else {
+            sound.playHitSnowman();
+          }
+          if (targetSm.hp <= 0) {
+            this.destroySnowman(targetSm, dx / d, dz / d, true);
+            this.stats.snowmenMelted += 1;
+            this.inventory.snow += 2;
+            if (Math.random() < 0.5) this.inventory.ice += 1;
+            sound.playSnowmanMelt();
+            this.emitHud(true);
+          }
         }
       }
     } else {
@@ -3128,39 +3604,249 @@ export class Frosthole3DEngine {
       dog.z *= k;
     }
 
-    const lungeBoost = dog.lungeTimer > 0 ? Math.sin((dog.lungeTimer / 0.24) * Math.PI) * 0.24 : 0;
+    const lungeBoost =
+      this.mode === 'LEVEL_COMPLETE'
+        ? Math.abs(Math.sin(this.outcomeTime * 8.2)) * 0.3
+        : !dog.downed && dog.lungeTimer > 0
+          ? Math.sin((dog.lungeTimer / 0.24) * Math.PI) * 0.24
+          : 0;
     dog.rig.root.position.set(dog.x, lungeBoost, dog.z);
     dog.rig.root.rotation.y = dog.facing;
 
-    if (moving) {
+    if (dog.downed && !moving) {
+      // Curled resting recovery pose beside shelter
+      dog.rig.body.position.y = 0.28 + Math.sin(this.elapsed * 2.4) * 0.015;
+      dog.rig.body.rotation.x = 0.04;
+      dog.rig.frontLeftLeg.rotation.x = 0.95;
+      dog.rig.frontRightLeg.rotation.x = 0.95;
+      dog.rig.backLeftLeg.rotation.x = -0.9;
+      dog.rig.backRightLeg.rotation.x = -0.9;
+      dog.rig.tail.rotation.y = Math.sin(this.elapsed * 2.2) * 0.1;
+      dog.rig.head.rotation.x = 0.28;
+    } else if (moving) {
       const stride = Math.sin(dog.walkPhase) * 0.68;
       dog.rig.body.position.y = 0.48 + Math.abs(Math.sin(dog.walkPhase)) * 0.055;
-      dog.rig.body.rotation.x = alertMode ? 0.08 : 0.02;
+      dog.rig.body.rotation.x = dog.hitFlash > 0 ? -0.18 * dog.hitFlash : alertMode ? 0.08 : 0.02;
       dog.rig.frontLeftLeg.rotation.x = stride;
       dog.rig.frontRightLeg.rotation.x = -stride;
       dog.rig.backLeftLeg.rotation.x = -stride * 0.92;
       dog.rig.backRightLeg.rotation.x = stride * 0.92;
+      dog.rig.tail.rotation.y = Math.sin(this.elapsed * (alertMode || this.mode === 'LEVEL_COMPLETE' ? 18 : 10) * speedMult) * 0.48;
+      dog.rig.head.rotation.x = alertMode ? 0.14 : Math.sin(this.elapsed * 1.9) * 0.04;
     } else if (dog.lungeTimer > 0) {
       dog.rig.body.rotation.x = -0.22;
       dog.rig.frontLeftLeg.rotation.x = -0.85;
       dog.rig.frontRightLeg.rotation.x = -0.85;
       dog.rig.backLeftLeg.rotation.x = 0.5;
       dog.rig.backRightLeg.rotation.x = 0.5;
+      dog.rig.tail.rotation.y = Math.sin(this.elapsed * 18) * 0.48;
+      dog.rig.head.rotation.x = 0.14;
     } else {
       dog.rig.body.position.y = 0.48 + Math.sin(this.elapsed * 3.1) * 0.015;
-      dog.rig.body.rotation.x *= 0.85;
+      dog.rig.body.rotation.x = dog.hitFlash > 0 ? -0.18 * dog.hitFlash : dog.rig.body.rotation.x * 0.85;
       dog.rig.frontLeftLeg.rotation.x *= 0.82;
       dog.rig.frontRightLeg.rotation.x *= 0.82;
       dog.rig.backLeftLeg.rotation.x *= 0.82;
       dog.rig.backRightLeg.rotation.x *= 0.82;
+      dog.rig.tail.rotation.y = Math.sin(this.elapsed * (alertMode || this.mode === 'LEVEL_COMPLETE' ? 18 : 10) * speedMult) * 0.48;
+      dog.rig.head.rotation.x = alertMode ? 0.14 : Math.sin(this.elapsed * 1.9) * 0.04;
     }
 
-    // Happy fast wagging tail & subtle glowing amber eyes at night
-    dog.rig.tail.rotation.y = Math.sin(this.elapsed * (alertMode ? 18 : 10) * speedMult) * 0.48;
-    dog.rig.head.rotation.x = alertMode ? 0.14 : Math.sin(this.elapsed * 1.9) * 0.04;
+    // Brief hit flash feedback on dog fur
+    for (const m of dog.rig.furMats) {
+      if (dog.hitFlash > 0) {
+        m.emissive.setHex(0xff6f61);
+        m.emissiveIntensity = dog.hitFlash * 0.85;
+      } else {
+        m.emissiveIntensity = 0;
+      }
+    }
+
+    // Subtle glowing amber eyes at night
     const nightGlow = this.getDarknessFactor();
     for (const em of dog.rig.eyeMats) {
       em.emissiveIntensity = 0.25 + nightGlow * 1.5;
+    }
+
+    // Friendly floating HP bar (shown when wounded or recovering)
+    const showHp = dog.hp < dog.maxHp || dog.downed;
+    dog.rig.hpBarBg.visible = showHp;
+    dog.rig.hpBarFill.visible = showHp;
+    if (showHp) {
+      const ratio = clamp(dog.hp / dog.maxHp, 0.04, 1);
+      dog.rig.hpBarFill.scale.x = ratio;
+      const fillMat = dog.rig.hpBarFill.material as THREE.MeshBasicMaterial;
+      fillMat.color.setHex(dog.downed ? 0x7cd4ff : ratio < 0.45 ? 0xffb84d : 0x4de394);
+      dog.rig.hpBarBg.quaternion.copy(this.camera.quaternion);
+      dog.rig.hpBarFill.quaternion.copy(this.camera.quaternion);
+    }
+  }
+
+  private updateWolves(dt: number, phase: DayPhase): void {
+    const e = this.currentLevel.enemies;
+    if (e.maxWolves > 0 && (phase === 'NIGHT' || phase === 'DUSK')) {
+      this.wolfSpawnTimer -= dt;
+      const maxW = phase === 'NIGHT' ? e.maxWolves : Math.max(1, e.maxWolves - 1);
+      if (this.wolfSpawnTimer <= 0 && this.wolves.filter((w) => !w.fleeing).length < maxW) {
+        if (Math.random() < e.wolfChance || this.wolves.length === 0) {
+          this.spawnWolf();
+        }
+        this.wolfSpawnTimer = (phase === 'NIGHT' ? 8.5 : 13.5) + Math.random() * 4;
+      }
+    }
+
+    const tent = this.structures.find((s) => s.type === 'tent');
+
+    for (let i = this.wolves.length - 1; i >= 0; i--) {
+      const wf = this.wolves[i];
+      wf.attackCooldown = Math.max(0, wf.attackCooldown - dt);
+      wf.hitFlash = Math.max(0, wf.hitFlash - dt * 5);
+      wf.lungeTimer = Math.max(0, wf.lungeTimer - dt);
+      wf.howlCooldown = Math.max(0, wf.howlCooldown - dt);
+
+      if (wf.fleeing) {
+        // Bolt off the lake when dawn arrives
+        wf.fleeTimer += dt;
+        const outLen = Math.hypot(wf.x, wf.z) || 1;
+        const ox = wf.x / outLen;
+        const oz = wf.z / outLen;
+        wf.x += ox * (wf.speed * 1.45) * dt;
+        wf.z += oz * (wf.speed * 1.45) * dt;
+        wf.facing = Math.atan2(ox, oz);
+        wf.walkPhase += dt * 16;
+        wf.rig.root.position.set(wf.x, 0, wf.z);
+        wf.rig.root.rotation.y = wf.facing;
+        const stride = Math.sin(wf.walkPhase) * 0.72;
+        wf.rig.frontLeftLeg.rotation.x = stride;
+        wf.rig.frontRightLeg.rotation.x = -stride;
+        wf.rig.backLeftLeg.rotation.x = -stride;
+        wf.rig.backRightLeg.rotation.x = stride;
+        if (wf.fleeTimer > 3.2 || outLen > this.lakeRadius + 2) {
+          this.scene.remove(wf.rig.root);
+          disposeObject3D(wf.rig.root);
+          this.wolves.splice(i, 1);
+        }
+        continue;
+      }
+
+      if (Math.hypot(wf.knockVx, wf.knockVz) > 0.1) {
+        wf.x += wf.knockVx * dt;
+        wf.z += wf.knockVz * dt;
+        wf.knockVx *= Math.pow(0.04, dt);
+        wf.knockVz *= Math.pow(0.04, dt);
+      }
+
+      // Wolves aggressively hunt the closest target among the player and the camp dog, or prowl toward the tent
+      const activeDog = this.dog && !this.dog.downed ? this.dog : null;
+      const dToPlayer = dist2(wf.x, wf.z, this.px, this.pz);
+      const dToDog = activeDog ? dist2(wf.x, wf.z, activeDog.x, activeDog.z) : Infinity;
+      let tx = tent ? tent.x : this.px;
+      let tz = tent ? tent.z : this.pz;
+      if (dToDog < 15.5 && dToDog < dToPlayer && activeDog) {
+        tx = activeDog.x;
+        tz = activeDog.z;
+      } else if (dToPlayer < 15.5 || !tent) {
+        tx = this.px;
+        tz = this.pz;
+      }
+      const dx = tx - wf.x;
+      const dz = tz - wf.z;
+      const d = Math.hypot(dx, dz) || 1;
+      const desiredFacing = Math.atan2(dx, dz);
+      let diff = desiredFacing - wf.facing;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      wf.facing += diff * Math.min(1, dt * 10);
+
+      const nextX = wf.x + (dx / d) * wf.speed * dt;
+      const nextZ = wf.z + (dz / d) * wf.speed * dt;
+
+      const blocker = this.structures.find(
+        (s) =>
+          (s.type === 'snow_wall' || s.type === 'ice_block' || s.type === 'tent') &&
+          (s.type === 'tent' || (s.buildProgress ?? 1) >= 0.35) &&
+          dist2(nextX, nextZ, s.x, s.z) < (s.type === 'tent' ? 2.15 : 1.32)
+      );
+
+      if (blocker) {
+        if (wf.attackCooldown <= 0) {
+          wf.attackCooldown = 1.05;
+          wf.lungeTimer = 0.24;
+          blocker.hp -= wf.damage;
+          blocker.placePop = 0.24;
+          sound.playWallHit();
+          this.spawnBurst(blocker.x, 0.85, blocker.z, blocker.type === 'ice_block' ? 0x9ce3ff : 0xeef7fc, 5, 2.2);
+          if (blocker.hp <= 0) {
+            if (blocker.type === 'tent') {
+              this.triggerGameOver('Taken down by a pack of arctic wolves.', 'wolves');
+              return;
+            }
+            this.clearStructureTaskVisuals(blocker);
+            if (this.activeTask?.targetId === blocker.id) this.activeTask = null;
+            this.scene.remove(blocker.group);
+            disposeObject3D(blocker.group);
+            this.structures = this.structures.filter((s) => s.id !== blocker.id);
+            this.shakeTimer = 0.16;
+          }
+        }
+      } else if (d > 1.25) {
+        wf.x = nextX;
+        wf.z = nextZ;
+        wf.walkPhase += dt * 14;
+      }
+
+      // Lunge-bite closest living target (player or camp dog) within reach
+      if (wf.attackCooldown <= 0) {
+        const hitPlayer = dToPlayer < 1.45;
+        const hitDog = Boolean(activeDog && dToDog < 1.42);
+        if (hitDog && (!hitPlayer || dToDog <= dToPlayer) && activeDog) {
+          wf.attackCooldown = 1.05;
+          wf.lungeTimer = 0.24;
+          this.damageDog(wf.damage, activeDog.x - wf.x, activeDog.z - wf.z, 'wolves');
+        } else if (hitPlayer) {
+          wf.attackCooldown = 1.05;
+          wf.lungeTimer = 0.24;
+          this.damagePlayer(wf.damage, this.px - wf.x, this.pz - wf.z, 'wolves');
+          if (this.pHp <= 0) return;
+        }
+      }
+
+      const lungeBoost = wf.lungeTimer > 0 ? Math.sin((wf.lungeTimer / 0.24) * Math.PI) * 0.28 : 0;
+      wf.rig.root.position.set(wf.x, lungeBoost, wf.z);
+      wf.rig.root.rotation.y = wf.facing;
+
+      const stride = Math.sin(wf.walkPhase) * 0.72;
+      wf.rig.body.position.y = 0.64 + Math.abs(Math.sin(wf.walkPhase)) * 0.06;
+      wf.rig.body.rotation.x = wf.hitFlash > 0 ? -0.18 * wf.hitFlash : 0.06;
+      wf.rig.frontLeftLeg.rotation.x = stride;
+      wf.rig.frontRightLeg.rotation.x = -stride;
+      wf.rig.backLeftLeg.rotation.x = -stride * 0.92;
+      wf.rig.backRightLeg.rotation.x = stride * 0.92;
+      wf.rig.tail.rotation.y = Math.sin(this.elapsed * 9 + wf.id) * 0.22;
+      wf.rig.jaw.rotation.x = wf.lungeTimer > 0 ? 0.42 : 0.08 + Math.sin(this.elapsed * 6 + wf.id) * 0.06;
+
+      for (const m of wf.rig.furMats) {
+        if (wf.hitFlash > 0) {
+          m.emissive.setHex(this.torchLit ? 0xff932e : 0xff7b7b);
+          m.emissiveIntensity = wf.hitFlash * 0.9;
+        } else {
+          m.emissiveIntensity = 0;
+        }
+      }
+
+      const nightGlow = this.getDarknessFactor();
+      for (const em of wf.rig.eyeMats) {
+        em.emissiveIntensity = 1.9 + nightGlow * 2.1;
+      }
+
+      const wounded = wf.hp < wf.maxHp;
+      wf.rig.hpBarBg.visible = wounded;
+      wf.rig.hpBarFill.visible = wounded;
+      if (wounded) {
+        wf.rig.hpBarFill.scale.x = Math.max(0.05, wf.hp / wf.maxHp);
+        wf.rig.hpBarBg.quaternion.copy(this.camera.quaternion);
+        wf.rig.hpBarFill.quaternion.copy(this.camera.quaternion);
+      }
     }
   }
 
@@ -3202,6 +3888,7 @@ export class Frosthole3DEngine {
       const sm = this.snowmen[i];
       sm.attackCooldown = Math.max(0, sm.attackCooldown - dt);
       sm.hitFlash = Math.max(0, sm.hitFlash - dt * 5);
+      sm.lungeTimer = Math.max(0, sm.lungeTimer - dt);
 
       if (sm.melting > 0) {
         // Brief crack/tremble before bursting into snow & ice chunks (never deflates like a balloon!)
@@ -3226,16 +3913,25 @@ export class Frosthole3DEngine {
         sm.knockVz *= Math.pow(0.04, dt);
       }
 
+      // Target closest threat among player, active camp dog, campfire, or tent
+      const activeDog = this.dog && !this.dog.downed ? this.dog : null;
+      const dToPlayer = dist2(sm.x, sm.z, this.px, this.pz);
+      const dToDog = activeDog ? dist2(sm.x, sm.z, activeDog.x, activeDog.z) : Infinity;
+
       let tx = this.px;
       let tz = this.pz;
-      if (dist2(sm.x, sm.z, this.px, this.pz) > 6.5) {
-        if (fire) {
-          tx = fire.x;
-          tz = fire.z;
-        } else if (tent) {
-          tx = tent.x;
-          tz = tent.z;
-        }
+      if (dToDog < 8.0 && dToDog < dToPlayer && activeDog) {
+        tx = activeDog.x;
+        tz = activeDog.z;
+      } else if (dToPlayer <= 8.5) {
+        tx = this.px;
+        tz = this.pz;
+      } else if (fire) {
+        tx = fire.x;
+        tz = fire.z;
+      } else if (tent) {
+        tx = tent.x;
+        tz = tent.z;
       }
 
       const dx = tx - sm.x;
@@ -3253,6 +3949,7 @@ export class Frosthole3DEngine {
       if (blocker) {
         if (sm.attackCooldown <= 0) {
           sm.attackCooldown = 1.2;
+          sm.lungeTimer = 0.24;
           blocker.hp -= sm.damage + 2;
           blocker.placePop = 0.25;
           sound.playWallHit();
@@ -3270,33 +3967,36 @@ export class Frosthole3DEngine {
             this.shakeTimer = 0.16;
           }
         }
-      } else {
+      } else if (d > 1.15) {
         sm.x = nextX;
         sm.z = nextZ;
         sm.walkPhase += dt * 7;
       }
 
-      // Hit player if adjacent
-      if (dist2(sm.x, sm.z, this.px, this.pz) < 1.38 && sm.attackCooldown <= 0) {
-        sm.attackCooldown = 1.1;
-        this.pHp = Math.max(0, this.pHp - sm.damage);
-        this.pWarmth = Math.max(0, this.pWarmth - Math.round(sm.damage * 0.8));
-        this.pSitting = false;
-        this.shakeTimer = 0.2;
-        sound.playPlayerHurt();
-        if (this.pHp <= 0) {
-          this.triggerGameOver('Overwhelmed by frost snowmen.', 'snowmen');
-          return;
+      // Attack closest living target (player or camp dog) within melee reach
+      if (sm.attackCooldown <= 0) {
+        const hitPlayer = dToPlayer < 1.38;
+        const hitDog = Boolean(activeDog && dToDog < 1.35);
+        if (hitDog && (!hitPlayer || dToDog <= dToPlayer) && activeDog) {
+          sm.attackCooldown = 1.12;
+          sm.lungeTimer = 0.24;
+          this.damageDog(sm.damage, activeDog.x - sm.x, activeDog.z - sm.z, 'snowmen');
+        } else if (hitPlayer) {
+          sm.attackCooldown = 1.1;
+          sm.lungeTimer = 0.24;
+          this.damagePlayer(sm.damage, this.px - sm.x, this.pz - sm.z, 'snowmen');
+          if (this.pHp <= 0) return;
         }
       }
 
-      // Update 3D snowman pose & hit flash reaction
-      sm.rig.root.position.set(sm.x, 0, sm.z);
+      // Update 3D snowman pose, attack lunge, & hit flash reaction
+      const lungeT = sm.lungeTimer > 0 ? Math.sin((sm.lungeTimer / 0.24) * Math.PI) : 0;
+      sm.rig.root.position.set(sm.x, lungeT * 0.22, sm.z);
       sm.rig.root.rotation.y = Math.atan2(dx, dz);
       sm.rig.body.rotation.z = Math.sin(sm.walkPhase) * 0.095;
-      sm.rig.body.rotation.x = sm.hitFlash > 0 ? -0.18 * sm.hitFlash : 0.04;
-      sm.rig.leftArm.rotation.x = Math.sin(sm.walkPhase) * 0.34;
-      sm.rig.rightArm.rotation.x = -Math.sin(sm.walkPhase) * 0.34;
+      sm.rig.body.rotation.x = sm.hitFlash > 0 ? -0.18 * sm.hitFlash : lungeT > 0 ? 0.24 * lungeT : 0.04;
+      sm.rig.leftArm.rotation.x = lungeT > 0 ? -1.1 * lungeT : Math.sin(sm.walkPhase) * 0.34;
+      sm.rig.rightArm.rotation.x = lungeT > 0 ? -1.1 * lungeT : -Math.sin(sm.walkPhase) * 0.34;
       sm.rig.scarfTail.rotation.z = -0.24 + Math.sin(this.elapsed * 5 + sm.id) * 0.22;
       for (const m of sm.rig.snowMats) {
         if (sm.hitFlash > 0) {
@@ -3467,16 +4167,26 @@ export class Frosthole3DEngine {
     if (this.stats.snowmenMelted >= lv.starMeltGoal) stars += 1;
     this.levelStarsEarned = stars;
     this.mode = 'LEVEL_COMPLETE';
+    this.outcomeTime = 0;
+    this.celebrationBurstTimer = 0.1;
+    this.pSitting = false;
+    this.activeTask = null;
+    this.spawnBurst(this.px, 1.8, this.pz, 0xffd15c, 20, 5.2);
+    this.spawnBurst(this.px, 2.2, this.pz, 0x62f2ba, 14, 4.6);
     this.saveBest();
     sound.playDawn();
     this.onLevelComplete?.(lv.id, stars);
     this.emitHud(true);
   }
 
-  private triggerGameOver(reason: string, reasonKey: 'froze' | 'tent' | 'snowmen'): void {
+  private triggerGameOver(reason: string, reasonKey: 'froze' | 'tent' | 'snowmen' | 'wolves'): void {
     this.mode = 'GAME_OVER';
+    this.outcomeTime = 0;
+    this.pSitting = false;
+    this.activeTask = null;
     this.gameOverReason = reason;
     this.gameOverReasonKey = reasonKey;
+    this.spawnBurst(this.px, 1.1, this.pz, 0x8cd9f5, 18, 3.6);
     this.saveBest();
     sound.playGameOver();
     this.emitHud(true);
@@ -3518,8 +4228,11 @@ export class Frosthole3DEngine {
     } else if (this.fishingActive && this.fishingPhase === 'bite') {
       this.reelInFish();
     } else {
+      const wf = this.wolves.find((w) => !w.fleeing && dist2(hit.x, hit.z, w.x, w.z) < 1.55);
       const sm = this.snowmen.find((s) => s.melting <= 0 && dist2(hit.x, hit.z, s.x, s.z) < 1.55);
-      if (sm && dist2(this.px, this.pz, sm.x, sm.z) <= MELEE_RANGE + 0.25) {
+      if (wf && dist2(this.px, this.pz, wf.x, wf.z) <= MELEE_RANGE + 0.35) {
+        this.hitWolf(wf);
+      } else if (sm && dist2(this.px, this.pz, sm.x, sm.z) <= MELEE_RANGE + 0.25) {
         this.hitSnowman(sm);
       } else {
         const node = this.nodes.find((n) => n.amount > 0 && dist2(hit.x, hit.z, n.x, n.z) < 1.8);
@@ -3601,6 +4314,10 @@ export class Frosthole3DEngine {
       this.scene.remove(sm.rig.root);
       disposeObject3D(sm.rig.root);
     }
+    for (const wf of this.wolves) {
+      this.scene.remove(wf.rig.root);
+      disposeObject3D(wf.rig.root);
+    }
     for (const fd of this.fishDrops) {
       this.scene.remove(fd.mesh);
       disposeObject3D(fd.mesh);
@@ -3626,6 +4343,7 @@ export class Frosthole3DEngine {
     this.structures = [];
     this.nodes = [];
     this.snowmen = [];
+    this.wolves = [];
     this.fishDrops = [];
     this.particles = [];
     this.debris = [];

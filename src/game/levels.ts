@@ -72,6 +72,8 @@ export interface LevelConfig {
     bruteChance: number;
     stalkerChance: number;
     hasBossOnFinalNight: boolean;
+    wolfChance: number;
+    maxWolves: number;
   };
   theme: LevelTheme;
   accentHex: string;
@@ -159,6 +161,8 @@ export const LEVELS: LevelConfig[] = [
       bruteChance: 0,
       stalkerChance: 0,
       hasBossOnFinalNight: false,
+      wolfChance: 0,
+      maxWolves: 0,
     },
     theme: {
       daySkyHex: 0x2a4b63,
@@ -234,6 +238,8 @@ export const LEVELS: LevelConfig[] = [
       bruteChance: 0.2,
       stalkerChance: 0.1,
       hasBossOnFinalNight: false,
+      wolfChance: 0,
+      maxWolves: 0,
     },
     theme: {
       daySkyHex: 0x3b3d68,
@@ -312,6 +318,8 @@ export const LEVELS: LevelConfig[] = [
       bruteChance: 0.35,
       stalkerChance: 0.2,
       hasBossOnFinalNight: false,
+      wolfChance: 0.42,
+      maxWolves: 2,
     },
     theme: {
       daySkyHex: 0x165e78,
@@ -391,6 +399,8 @@ export const LEVELS: LevelConfig[] = [
       bruteChance: 0.35,
       stalkerChance: 0.35,
       hasBossOnFinalNight: false,
+      wolfChance: 0.48,
+      maxWolves: 3,
     },
     theme: {
       daySkyHex: 0x4d2a3d,
@@ -464,6 +474,8 @@ export const LEVELS: LevelConfig[] = [
       bruteChance: 0.4,
       stalkerChance: 0.35,
       hasBossOnFinalNight: true,
+      wolfChance: 0.52,
+      maxWolves: 3,
     },
     theme: {
       daySkyHex: 0x263240,

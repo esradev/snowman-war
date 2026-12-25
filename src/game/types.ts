@@ -188,7 +188,7 @@ export interface HudSnapshot {
   bannerKey: 'dayStart' | 'nightSurvived' | 'nightFall' | 'dawnMelt' | 'bossIncoming' | null;
   bannerDay: number;
   gameOverReason: string | null;
-  gameOverReasonKey: 'froze' | 'tent' | 'snowmen' | null;
+  gameOverReasonKey: 'froze' | 'tent' | 'snowmen' | 'wolves' | null;
   levelId: number;
   targetNights: number;
   levelStarsEarned: number;

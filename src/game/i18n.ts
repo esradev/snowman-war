@@ -30,7 +30,7 @@ export type PromptKey =
 
 export type BannerKey = 'dayStart' | 'nightSurvived' | 'nightFall' | 'dawnMelt' | 'bossIncoming';
 
-export type GameOverReasonKey = 'froze' | 'tent' | 'snowmen';
+export type GameOverReasonKey = 'froze' | 'tent' | 'snowmen' | 'wolves';
 
 export type BuildToolId = Exclude<ToolId, 'act' | 'eat'>;
 
@@ -400,15 +400,15 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         },
         glacier: {
           name: 'Blue Glacier Basin',
-          desc: 'Exposed dual-hole ice outpost facing heavy Glacier Brutes.',
+          desc: 'Exposed dual-hole ice outpost facing Glacier Brutes and arctic wolves.',
         },
         pass: {
           name: 'Crimson Aurora Pass',
-          desc: 'Two-campfire stronghold under red aurora against relentless waves.',
+          desc: 'Two-campfire stronghold under red aurora against snowmen and wolf packs.',
         },
         summit: {
           name: 'Frost King Summit',
-          desc: 'Minimal camp with zero walls — survive the blizzard and the Frost King!',
+          desc: 'Minimal camp with zero walls — survive wolves, the blizzard, and the Frost King!',
         },
       },
     },
@@ -428,6 +428,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         froze: 'The winter night froze your camp.',
         tent: 'The snowmen collapsed your camp tent.',
         snowmen: 'Overwhelmed by frost snowmen.',
+        wolves: 'Taken down by a pack of arctic wolves.',
       },
       nightsSurvived: 'Nights Survived',
       fishCaught: 'Fish Caught',
@@ -636,15 +637,15 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         },
         glacier: {
           name: 'حوض الجليد الأزرق',
-          desc: 'مخيم مكشوف بحفرتَي صيد في مواجهة عمالقة الجليد.',
+          desc: 'مخيم مكشوف بحفرتَي صيد في مواجهة عمالقة الجليد والذئاب القطبية.',
         },
         pass: {
           name: 'ممر الشفق القرمزي',
-          desc: 'حصن بنارَي مخيم تحت الشفق الأحمر ضد موجات متواصلة.',
+          desc: 'حصن بنارَي مخيم تحت الشفق الأحمر ضد رجال الثلج وقطعان الذئاب.',
         },
         summit: {
           name: 'قمة ملك الصقيع',
-          desc: 'مخيم بلا جدران — اصمد أمام العاصفة وهجوم ملك الصقيع!',
+          desc: 'مخيم بلا جدران — اصمد أمام الذئاب والعاصفة وملك الصقيع!',
         },
       },
     },
@@ -664,6 +665,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         froze: 'ليلة الشتاء جمّدت مخيمك.',
         tent: 'دمّر رجال الثلج خيمة مخيمك.',
         snowmen: 'حاصرك رجال الثلج الجليديون.',
+        wolves: 'هجم عليك قطيع من الذئاب القطبية.',
       },
       nightsSurvived: 'الليالي التي نجوت منها',
       fishCaught: 'الأسماك المصطادة',
@@ -872,15 +874,15 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         },
         glacier: {
           name: 'حوضه یخچال آبی',
-          desc: 'کمپ باز با دو حفره ماهیگیری در برابر آدم‌برفی‌های غول‌پیکر.',
+          desc: 'کمپ باز با دو حفره ماهیگیری در برابر آدم‌برفی‌های غول‌پیکر و گرگ‌های قطبی.',
         },
         pass: {
           name: 'گذرگاه شفق سرخ',
-          desc: 'دژ دوآتشه زیر شفق قرمز در برابر موج‌های پی‌درپی دشمن.',
+          desc: 'دژ دوآتشه زیر شفق قرمز در برابر آدم‌برفی‌ها و گله گرگ‌ها.',
         },
         summit: {
           name: 'قله پادشاه یخبندان',
-          desc: 'کمپ بدون دیوار — در کولاک دوام بیاورید و پادشاه یخبندان را شکست دهید!',
+          desc: 'کمپ بدون دیوار — در برابر گرگ‌ها، کولاک و پادشاه یخبندان دوام بیاورید!',
         },
       },
     },
@@ -900,6 +902,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         froze: 'سرمای شب زمستانی کمپ شما را منجمد کرد.',
         tent: 'آدم‌برفی‌ها چادر کمپ شما را خراب کردند.',
         snowmen: 'توسط آدم‌برفی‌ها محاصره شدید.',
+        wolves: 'توسط گله گرگ‌های قطبی شکست خوردید.',
       },
       nightsSurvived: 'شب‌های دوام آورده',
       fishCaught: 'ماهی‌های صید شده',
